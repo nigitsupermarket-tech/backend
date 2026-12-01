@@ -1,4 +1,6 @@
 import nodemailer from "nodemailer";
+import { createApprovalLinks } from "./approvalLinkIssue.service";
+import type { ApprovalRequestType } from "../lib/approvalLinkToken";
 
 // ✅ FIX: Centralised brand colours — was using #C71EFF (purple) which belongs
 // to a different project (EquipUniverse/SuperBusinessWoman). NigitTriple is green.
@@ -40,6 +42,33 @@ const baseStyles = `
   .note { color: #9ca3af; font-size: 13px; }
   .footer { text-align: center; padding: 20px; color: #9ca3af; font-size: 13px; }
 `;
+
+
+// ── one-time "approve from email" links ─────────────────────────────────────
+// Returns lowercase-email → personal URL. Never throws: if links can't be
+// made (switch off, DB hiccup) the email simply goes out without one, exactly
+// as before.
+async function personalApprovalLinks(
+  requestType: ApprovalRequestType,
+  requestId: string | undefined,
+  emails: string[],
+): Promise<Map<string, string>> {
+  if (!requestId) return new Map();
+  try {
+    return await createApprovalLinks({ requestType, requestId, recipientEmails: emails });
+  } catch (err) {
+    console.error("[approval-links] could not create links:", (err as Error)?.message);
+    return new Map();
+  }
+}
+
+const approvalLinkBlock = (url?: string): string =>
+  url
+    ? `<p style="text-align:center;margin:28px 0 8px;">
+          <a href="${url}" class="button" style="background:#166534;">Review &amp; decide (no login)</a>
+        </p>
+        <p class="note" style="text-align:center;margin:0 0 20px;">This personal link works once and does not expire. Please don't forward this email — anyone with the link can decide this request.</p>`
+    : "";
 
 export async function sendEmail(data: EmailData): Promise<void> {
   try {
@@ -548,6 +577,8 @@ export async function sendAdminStockNotificationEmail(
     reason?: string;
     source: string;
     autoApproved: boolean;
+    /** StockApprovalRequest id — enables the personal no-login approval link. */
+    requestId?: string;
   },
 ): Promise<void> {
   if (!adminEmails || adminEmails.length === 0) return;
@@ -559,7 +590,11 @@ export async function sendAdminStockNotificationEmail(
     ? `<span style="color:#16a34a;font-weight:700;">AUTO-APPROVED</span>`
     : `<span style="color:#d97706;font-weight:700;">PENDING APPROVAL</span>`;
 
-  const html = `
+  const links = params.autoApproved
+    ? new Map<string, string>()
+    : await personalApprovalLinks("STOCK", params.requestId, adminEmails);
+
+  const buildHtml = (approvalUrl?: string) => `
     <!DOCTYPE html><html><head><meta charset="utf-8"><style>${baseStyles}
       .stock-box { background:#f0fdf4; border:1px solid #86efac; border-radius:8px; padding:20px; margin:20px 0; }
       .badge { display:inline-block; font-weight:700; font-size:13px; padding:3px 10px; border-radius:99px; }
@@ -577,6 +612,7 @@ export async function sendAdminStockNotificationEmail(
           <p style="margin:0;"><strong>Status:</strong> ${statusBadge}</p>
         </div>
         ${!params.autoApproved ? `
+        ${approvalLinkBlock(approvalUrl)}
         <p style="text-align:center;margin:28px 0;">
           <a href="${adminStockUrl}" class="button">Review in Admin</a>
         </p>` : ""}
@@ -595,7 +631,7 @@ export async function sendAdminStockNotificationEmail(
       sendEmail({
         to: adminEmail,
         subject,
-        html,
+        html: buildHtml(links.get(adminEmail.trim().toLowerCase())),
         text: `Stock change by ${params.requestedBy} (${params.requestedByRole}): ${params.productName} (${params.productSku}) — ${params.currentQty} → ${params.requestedQty} (${diffLabel}). Status: ${params.autoApproved ? "AUTO-APPROVED" : "PENDING APPROVAL"}. Reason: ${params.reason || "N/A"}`,
       }),
     ),
@@ -611,13 +647,16 @@ export async function sendAdminVoidRequestEmail(
     requestedBy: string;
     requestedByRole: string;
     reason: string;
+    /** VoidApprovalRequest id — enables the personal no-login approval link. */
+    requestId?: string;
   },
 ): Promise<void> {
   if (!adminEmails || adminEmails.length === 0) return;
 
+  const links = await personalApprovalLinks("VOID", params.requestId, adminEmails);
   const adminVoidUrl = `${process.env.ADMIN_URL || process.env.CLIENT_URL}/admin/pos/void-requests`;
 
-  const html = `
+  const buildHtml = (approvalUrl?: string) => `
     <!DOCTYPE html><html><head><meta charset="utf-8"><style>${baseStyles}
       .void-box { background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:20px; margin:20px 0; }
       .badge { display:inline-block; font-weight:700; font-size:13px; padding:3px 10px; border-radius:99px; color:#d97706; }
@@ -633,6 +672,7 @@ export async function sendAdminVoidRequestEmail(
           <p style="margin:0 0 8px;"><strong>Reason:</strong> ${params.reason}</p>
           <p style="margin:0;"><strong>Status:</strong> <span class="badge">PENDING APPROVAL</span></p>
         </div>
+        ${approvalLinkBlock(approvalUrl)}
         <p style="text-align:center;margin:28px 0;">
           <a href="${adminVoidUrl}" class="button">Review Request</a>
         </p>
@@ -649,7 +689,7 @@ export async function sendAdminVoidRequestEmail(
       sendEmail({
         to: adminEmail,
         subject,
-        html,
+        html: buildHtml(links.get(adminEmail.trim().toLowerCase())),
         text: `${params.requestedBy} (${params.requestedByRole}) requested to void order ${params.posOrderNumber} (₦${params.orderTotal.toLocaleString()}). Reason: ${params.reason}. Status: PENDING APPROVAL.`,
       }),
     ),
@@ -675,10 +715,13 @@ export async function sendAdminProductDeleteRequestEmail(
       variations: number;
       hasOrderHistory: boolean;
     };
+    /** ProductDeleteApprovalRequest id — enables the personal no-login approval link. */
+    requestId?: string;
   },
 ): Promise<void> {
   if (!adminEmails || adminEmails.length === 0) return;
 
+  const links = await personalApprovalLinks("PRODUCT_DELETE", params.requestId, adminEmails);
   const adminDeleteUrl = `${process.env.ADMIN_URL || process.env.CLIENT_URL}/admin/products/delete-requests`;
   const r = params.relatedRecords;
   const relatedRows = [
@@ -698,7 +741,7 @@ export async function sendAdminProductDeleteRequestEmail(
     )
     .join("");
 
-  const html = `
+  const buildHtml = (approvalUrl?: string) => `
     <!DOCTYPE html><html><head><meta charset="utf-8"><style>${baseStyles}
       .void-box { background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:20px; margin:20px 0; }
       .badge { display:inline-block; font-weight:700; font-size:13px; padding:3px 10px; border-radius:99px; color:#d97706; }
@@ -723,6 +766,7 @@ export async function sendAdminProductDeleteRequestEmail(
           }
           <p style="margin:0;"><strong>Status:</strong> <span class="badge">PENDING APPROVAL</span></p>
         </div>
+        ${approvalLinkBlock(approvalUrl)}
         <p style="text-align:center;margin:28px 0;">
           <a href="${adminDeleteUrl}" class="button">Review Request</a>
         </p>
@@ -739,7 +783,7 @@ export async function sendAdminProductDeleteRequestEmail(
       sendEmail({
         to: adminEmail,
         subject,
-        html,
+        html: buildHtml(links.get(adminEmail.trim().toLowerCase())),
         text: `${params.requestedBy} (${params.requestedByRole}) requested to permanently delete product ${params.productName} (${params.productSku}). Reason: ${params.reason}. Status: PENDING APPROVAL.`,
       }),
     ),

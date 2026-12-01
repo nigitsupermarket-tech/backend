@@ -33,6 +33,8 @@ import consultationRoutes from "./routes/consultation.routes";
 import quotationRoutes from "./routes/quotation.routes";
 import contactRoutes from "./routes/contact.routes";
 import draftRoutes from "./routes/draft.routes";
+import approvalLinkRoutes from "./routes/approvalLink.routes";
+import { redactApprovalToken } from "./lib/redactUrl";
 
 // Import middleware
 import { errorHandler } from "./middlewares/errorHandler";
@@ -53,6 +55,10 @@ function morganMiddleware(format: "dev" | "combined") {
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const morgan = require("morgan");
+    // Never log email-approval tokens (they are credentials in the URL path).
+    morgan.token("url", (req: any) =>
+      redactApprovalToken(req.originalUrl || req.url),
+    );
     return morgan(format);
   } catch (err) {
     console.error(
@@ -178,6 +184,7 @@ app.use(`${API_PREFIX}/consultations`, consultationRoutes);
 app.use(`${API_PREFIX}/quotations`, quotationRoutes);
 app.use(API_PREFIX, contactRoutes);
 app.use(`${API_PREFIX}/drafts`, draftRoutes);
+app.use(`${API_PREFIX}/approval-links`, approvalLinkRoutes);
 
 // ============================================
 // ERROR HANDLING

@@ -5,7 +5,7 @@ import {
   endOfDayWAT,
   todayYmdWAT,
 } from "../utils/dateRange";
-import { Response, NextFunction } from "express";
+import { Request, Response, NextFunction } from "express";
 import prisma from "../config/database";
 import { AppError, NotFoundError } from "../utils/appError";
 import { AuthRequest } from "../middlewares/auth.middleware";
@@ -952,6 +952,7 @@ export const requestVoidOrder = async (
           requestedBy: user.name,
           requestedByRole: req.user!.role,
           reason: String(reason).trim(),
+          requestId: request.id,
         }).catch((err) =>
           console.error("[email] Void request notification failed:", err),
         );
@@ -1069,6 +1070,88 @@ export const getVoidRequestsPendingCount = async (
 // Admin-only — approves the request AND performs the actual void + stock
 // restoration in one step.
 
+type ApprovalVia = "app" | "email-link";
+
+// Shared by the in-app handlers and the email-link flow.
+export const approveVoidCore = async (
+  id: string,
+  actor: { id: string; name: string },
+  reviewNote?: string,
+  via: ApprovalVia = "app",
+  req?: Request,
+) => {
+  const request = await prisma.voidApprovalRequest.findUnique({
+    where: { id },
+  });
+  if (!request) throw new NotFoundError("Void request not found");
+  if (request.status !== "PENDING") {
+    throw new AppError("Request is no longer pending", 400);
+  }
+
+  // Perform the actual void — will throw (and leave the request PENDING)
+  // if the order was already voided/refunded by some other path since
+  // the request was made.
+  await executeVoidOrder(request.posOrderId, request.reason, actor.id);
+
+  const updated = await prisma.voidApprovalRequest.update({
+    where: { id },
+    data: {
+      status: "APPROVED",
+      reviewedBy: actor.id,
+      reviewedByName: actor.name,
+      reviewedAt: new Date(),
+      reviewNote,
+    },
+  });
+
+  logActivity({
+    userId: actor.id,
+    action: "approve void request",
+    entity: "pos_order",
+    entityId: request.posOrderId,
+    metadata: { posOrderNumber: request.posOrderNumber, reviewNote, via },
+    req,
+  });
+  return updated;
+};
+
+export const rejectVoidCore = async (
+  id: string,
+  actor: { id: string; name: string },
+  reviewNote?: string,
+  via: ApprovalVia = "app",
+  req?: Request,
+) => {
+  const request = await prisma.voidApprovalRequest.findUnique({
+    where: { id },
+  });
+  if (!request) throw new NotFoundError("Void request not found");
+  if (request.status !== "PENDING") {
+    throw new AppError("Request is no longer pending", 400);
+  }
+
+  const updated = await prisma.voidApprovalRequest.update({
+    where: { id },
+    data: {
+      status: "REJECTED",
+      reviewedBy: actor.id,
+      reviewedByName: actor.name,
+      reviewedAt: new Date(),
+      reviewNote,
+    },
+  });
+
+  logActivity({
+    userId: actor.id,
+    action: "reject void request",
+    entity: "pos_order",
+    entityId: request.posOrderId,
+    metadata: { posOrderNumber: request.posOrderNumber, reviewNote, via },
+    req,
+  });
+  return updated;
+};
+
 export const approveVoidRequest = async (
   req: AuthRequest,
   res: Response,
@@ -1077,48 +1160,16 @@ export const approveVoidRequest = async (
   try {
     const id = req.params.id as string;
     const { reviewNote } = req.body;
-
-    const request = await prisma.voidApprovalRequest.findUnique({
-      where: { id },
-    });
-    if (!request) throw new NotFoundError("Void request not found");
-    if (request.status !== "PENDING") {
-      throw new AppError("Request is no longer pending", 400);
-    }
-
     const admin = await prisma.user.findUnique({
       where: { id: req.user!.userId },
     });
-
-    // Perform the actual void — will throw (and leave the request PENDING)
-    // if the order was already voided/refunded by some other path since
-    // the request was made.
-    await executeVoidOrder(
-      request.posOrderId,
-      request.reason,
-      req.user!.userId,
-    );
-
-    const updated = await prisma.voidApprovalRequest.update({
-      where: { id },
-      data: {
-        status: "APPROVED",
-        reviewedBy: req.user!.userId,
-        reviewedByName: admin?.name,
-        reviewedAt: new Date(),
-        reviewNote,
-      },
-    });
-
-    logActivity({
-      userId: req.user!.userId,
-      action: "approve void request",
-      entity: "pos_order",
-      entityId: request.posOrderId,
-      metadata: { posOrderNumber: request.posOrderNumber, reviewNote },
+    const updated = await approveVoidCore(
+      id,
+      { id: req.user!.userId, name: admin?.name as string },
+      reviewNote,
+      "app",
       req,
-    });
-
+    );
     res.status(200).json({
       success: true,
       message: "Void request approved — order voided and stock restored",
@@ -1138,39 +1189,16 @@ export const rejectVoidRequest = async (
   try {
     const id = req.params.id as string;
     const { reviewNote } = req.body;
-
-    const request = await prisma.voidApprovalRequest.findUnique({
-      where: { id },
-    });
-    if (!request) throw new NotFoundError("Void request not found");
-    if (request.status !== "PENDING") {
-      throw new AppError("Request is no longer pending", 400);
-    }
-
     const admin = await prisma.user.findUnique({
       where: { id: req.user!.userId },
     });
-
-    const updated = await prisma.voidApprovalRequest.update({
-      where: { id },
-      data: {
-        status: "REJECTED",
-        reviewedBy: req.user!.userId,
-        reviewedByName: admin?.name,
-        reviewedAt: new Date(),
-        reviewNote,
-      },
-    });
-
-    logActivity({
-      userId: req.user!.userId,
-      action: "reject void request",
-      entity: "pos_order",
-      entityId: request.posOrderId,
-      metadata: { posOrderNumber: request.posOrderNumber, reviewNote },
+    const updated = await rejectVoidCore(
+      id,
+      { id: req.user!.userId, name: admin?.name as string },
+      reviewNote,
+      "app",
       req,
-    });
-
+    );
     res.status(200).json({
       success: true,
       message: "Void request rejected",

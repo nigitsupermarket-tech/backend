@@ -620,8 +620,12 @@ export const updateNotifications = async (
   next: NextFunction,
 ) => {
   try {
-    const { adminNotificationEmails, orderStatusEmailMode, invoiceEmailMode } =
-      req.body;
+    const {
+      adminNotificationEmails,
+      orderStatusEmailMode,
+      invoiceEmailMode,
+      emailApprovalEnabled,
+    } = req.body;
     const data: any = {};
 
     // adminNotificationEmails is optional on this endpoint now — only
@@ -670,6 +674,17 @@ export const updateNotifications = async (
         });
       }
       data.invoiceEmailMode = invoiceEmailMode;
+    }
+
+    // One-time "approve from email" links — master on/off switch.
+    if (emailApprovalEnabled !== undefined) {
+      if (typeof emailApprovalEnabled !== "boolean") {
+        return res.status(400).json({
+          success: false,
+          message: "emailApprovalEnabled must be a boolean",
+        });
+      }
+      data.emailApprovalEnabled = emailApprovalEnabled;
     }
 
     if (Object.keys(data).length === 0) {

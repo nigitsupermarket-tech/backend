@@ -1167,6 +1167,7 @@ export const requestProductDelete = async (
           requestedByRole: req.user!.role,
           reason: String(reason).trim(),
           relatedRecords,
+          requestId: request.id,
         }).catch((err) =>
           console.error(
             "[email] Product delete request notification failed:",
@@ -1324,6 +1325,114 @@ export const getProductDeleteRequest = async (
 // PUT /api/v1/products/delete-requests/:id/approve
 // Admin-only — approves the request AND performs the actual hard delete in
 // one step.
+type ApprovalVia = "app" | "email-link";
+
+// Shared by the in-app handlers and the email-link flow.
+export const approveProductDeleteCore = async (
+  id: string,
+  actor: { id: string; name: string },
+  reviewNote?: string,
+  via: ApprovalVia = "app",
+  req?: Request,
+) => {
+  const request = await prisma.productDeleteApprovalRequest.findUnique({
+    where: { id },
+  });
+  if (!request) throw new NotFoundError("Delete request not found");
+  if (request.status !== "PENDING") {
+    throw new AppError("Request is no longer pending", 400);
+  }
+
+  // Perform the actual hard delete — will throw (and leave the request
+  // PENDING) if the product was already deleted by some other path.
+  const { relatedRecords } = await executeProductDelete(request.productId);
+
+  const updated = await prisma.productDeleteApprovalRequest.update({
+    where: { id },
+    data: {
+      status: "APPROVED",
+      reviewedBy: actor.id,
+      reviewedByName: actor.name,
+      reviewedAt: new Date(),
+      reviewNote,
+      relatedRecords, // refresh with the counts as of the actual delete
+    },
+  });
+
+  logActivity({
+    userId: actor.id,
+    action: "approve product delete request",
+    entity: "product",
+    entityId: request.productId,
+    metadata: {
+      name: request.productName,
+      sku: request.productSku,
+      requestedByName: request.requestedByName,
+      reviewNote,
+      relatedRecords,
+      via,
+    },
+    req,
+  });
+  return updated;
+};
+
+export const rejectProductDeleteCore = async (
+  id: string,
+  actor: { id: string; name: string },
+  reviewNote?: string,
+  via: ApprovalVia = "app",
+  req?: Request,
+) => {
+  const request = await prisma.productDeleteApprovalRequest.findUnique({
+    where: { id },
+  });
+  if (!request) throw new NotFoundError("Delete request not found");
+  if (request.status !== "PENDING") {
+    throw new AppError("Request is no longer pending", 400);
+  }
+
+  const updated = await prisma.productDeleteApprovalRequest.update({
+    where: { id },
+    data: {
+      status: "REJECTED",
+      reviewedBy: actor.id,
+      reviewedByName: actor.name,
+      reviewedAt: new Date(),
+      reviewNote,
+    },
+  });
+
+  // Unfreeze — the product goes back to normal storefront/POS
+  // visibility now that the request is no longer pending. Guarded in
+  // case the product was itself removed by some other path in the
+  // meantime (rare, but this rejection should still succeed either way).
+  await prisma.product
+    .update({
+      where: { id: request.productId },
+      data: { pendingDeleteRequest: false },
+    })
+    .catch(() => null);
+
+  logActivity({
+    userId: actor.id,
+    action: "reject product delete request",
+    entity: "product",
+    entityId: request.productId,
+    metadata: {
+      name: request.productName,
+      sku: request.productSku,
+      reviewNote,
+      via,
+    },
+    req,
+  });
+  return updated;
+};
+
+// PUT /api/v1/products/delete-requests/:id/approve
+// Admin-only — approves the request AND performs the actual hard delete in
+// one step.
 export const approveProductDeleteRequest = async (
   req: AuthRequest,
   res: Response,
@@ -1332,50 +1441,16 @@ export const approveProductDeleteRequest = async (
   try {
     const id = req.params.id as string;
     const { reviewNote } = req.body;
-
-    const request = await prisma.productDeleteApprovalRequest.findUnique({
-      where: { id },
-    });
-    if (!request) throw new NotFoundError("Delete request not found");
-    if (request.status !== "PENDING") {
-      throw new AppError("Request is no longer pending", 400);
-    }
-
     const admin = await prisma.user.findUnique({
       where: { id: req.user!.userId },
     });
-
-    // Perform the actual hard delete — will throw (and leave the request
-    // PENDING) if the product was already deleted by some other path.
-    const { relatedRecords } = await executeProductDelete(request.productId);
-
-    const updated = await prisma.productDeleteApprovalRequest.update({
-      where: { id },
-      data: {
-        status: "APPROVED",
-        reviewedBy: req.user!.userId,
-        reviewedByName: admin?.name,
-        reviewedAt: new Date(),
-        reviewNote,
-        relatedRecords, // refresh with the counts as of the actual delete
-      },
-    });
-
-    logActivity({
-      userId: req.user!.userId,
-      action: "approve product delete request",
-      entity: "product",
-      entityId: request.productId,
-      metadata: {
-        name: request.productName,
-        sku: request.productSku,
-        requestedByName: request.requestedByName,
-        reviewNote,
-        relatedRecords,
-      },
+    const updated = await approveProductDeleteCore(
+      id,
+      { id: req.user!.userId, name: admin?.name as string },
+      reviewNote,
+      "app",
       req,
-    });
-
+    );
     res.status(200).json({
       success: true,
       message: "Delete request approved — product permanently deleted",
@@ -1395,54 +1470,16 @@ export const rejectProductDeleteRequest = async (
   try {
     const id = req.params.id as string;
     const { reviewNote } = req.body;
-
-    const request = await prisma.productDeleteApprovalRequest.findUnique({
-      where: { id },
-    });
-    if (!request) throw new NotFoundError("Delete request not found");
-    if (request.status !== "PENDING") {
-      throw new AppError("Request is no longer pending", 400);
-    }
-
     const admin = await prisma.user.findUnique({
       where: { id: req.user!.userId },
     });
-
-    const updated = await prisma.productDeleteApprovalRequest.update({
-      where: { id },
-      data: {
-        status: "REJECTED",
-        reviewedBy: req.user!.userId,
-        reviewedByName: admin?.name,
-        reviewedAt: new Date(),
-        reviewNote,
-      },
-    });
-
-    // Unfreeze — the product goes back to normal storefront/POS
-    // visibility now that the request is no longer pending. Guarded in
-    // case the product was itself removed by some other path in the
-    // meantime (rare, but this rejection should still succeed either way).
-    await prisma.product
-      .update({
-        where: { id: request.productId },
-        data: { pendingDeleteRequest: false },
-      })
-      .catch(() => null);
-
-    logActivity({
-      userId: req.user!.userId,
-      action: "reject product delete request",
-      entity: "product",
-      entityId: request.productId,
-      metadata: {
-        name: request.productName,
-        sku: request.productSku,
-        reviewNote,
-      },
+    const updated = await rejectProductDeleteCore(
+      id,
+      { id: req.user!.userId, name: admin?.name as string },
+      reviewNote,
+      "app",
       req,
-    });
-
+    );
     res.status(200).json({
       success: true,
       message: "Delete request rejected",

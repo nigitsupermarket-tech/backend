@@ -48,7 +48,11 @@ model User {
   // Relations
   addresses         Address[]
   orders            Order[]
-  cart              Cart?
+  // One-to-many on purpose: Prisma needs @unique on Cart.userId to model a 1:1,
+  // and on MongoDB that becomes a PLAIN unique index that breaks guest carts
+  // (see scripts/fix-cart-indexes.ts). Uniqueness is enforced instead by the
+  // PARTIAL unique indexes created by src/lib/cartIndexes.ts.
+  carts             Cart[]
   reviews           Review[]
   wishlist          Wishlist?
   posOrders         POSOrder[]  // Staff/admin POS orders
@@ -162,6 +166,11 @@ model SiteSetting {
   //   confirmation, etc).
   invoiceEmailMode      String   @default("manual") // "manual" | "auto"
   orderStatusEmailMode  String   @default("manual") // "manual" | "auto"
+
+  // Master switch for one-time "approve from email" links. Default OFF;
+  // only an ADMIN can turn it on (Settings). Read live (never cached) so
+  // switching it off instantly kills every outstanding link.
+  emailApprovalEnabled  Boolean? @default(false)
 
   // Payment Settings
   paystackPublicKey String?
@@ -558,14 +567,20 @@ model Promotion {
 
 model Cart {
   id        String     @id @default(auto()) @map("_id") @db.ObjectId
-  userId    String?    @unique @db.ObjectId
-  sessionId String?    @unique
+  userId    String?    @db.ObjectId
+  sessionId String?
   items     CartItem[]
   createdAt DateTime   @default(now())
   updatedAt DateTime   @updatedAt
 
   user      User?      @relation(fields: [userId], references: [id], onDelete: Cascade)
 
+  // Non-unique lookups only. One-cart-per-user / per-session uniqueness lives in
+  // the partial unique indexes (carts_userId_partial_unique,
+  // carts_sessionId_partial_unique) — NOT here, so `prisma db push` never
+  // tries to (re)create a plain unique index.
+  @@index([userId])
+  @@index([sessionId])
   @@map("carts")
 }
 
@@ -1453,4 +1468,27 @@ model UserDraftState {
   @@unique([userId, key])
   @@index([userId])
   @@map("user_draft_states")
+}
+
+
+// ============================================
+// EMAIL APPROVAL LINKS
+// One row per (request, admin recipient). The raw token is only ever in the
+// emailed URL — we store its SHA-256. A link never expires but works exactly
+// once (usedAt), and all sibling links for the same request die when any one
+// is used.
+// ============================================
+model ApprovalLink {
+  id             String    @id @default(auto()) @map("_id") @db.ObjectId
+  requestType    String    // STOCK | VOID | PRODUCT_DELETE
+  requestId      String    @db.ObjectId
+  tokenHash      String    @unique
+  recipientEmail String
+  adminUserId    String    @db.ObjectId
+  usedAt         DateTime?
+  decision       String?   // APPROVE | REJECT
+  createdAt      DateTime  @default(now())
+
+  @@index([requestType, requestId])
+  @@map("approval_links")
 }

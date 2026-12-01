@@ -1,5 +1,5 @@
 // backend/src/controllers/stockApproval.controller.ts
-import { Response, NextFunction } from "express";
+import { Request, Response, NextFunction } from "express";
 import prisma from "../config/database";
 import { AppError, NotFoundError } from "../utils/appError";
 import { AuthRequest } from "../middlewares/auth.middleware";
@@ -246,6 +246,7 @@ export const createStockRequest = async (
         reason,
         source: source || "INVENTORY",
         autoApproved: false,
+        requestId: request.id,
       }).catch((err) => console.error("[email] Stock notification failed:", err));
     }).catch(() => {});
 
@@ -346,6 +347,42 @@ export const getStockRequests = async (
 // POST /api/v1/stock-approvals/:id/approve
 // Admin approves a single request — applies the stock change
 // ─────────────────────────────────────────────────────────────────────────────
+export type ApprovalVia = "app" | "email-link";
+
+// Shared by the in-app handler and the email-link flow so both apply exactly
+// the same rules. Throws NotFoundError / AppError; callers shape the response.
+export const approveStockCore = async (
+  id: string,
+  actor: { id: string; name: string },
+  reviewNote?: string,
+  via: ApprovalVia = "app",
+  req?: Request,
+) => {
+  const request = await prisma.stockApprovalRequest.findUnique({
+    where: { id },
+  });
+  if (!request) throw new NotFoundError("Request not found");
+  if (request.status !== "PENDING")
+    throw new AppError("Request is no longer pending", 400);
+
+  // Apply the requested change to the live stock + mark approved atomically.
+  await applyApprovedRequest(
+    request,
+    { id: actor.id, name: actor.name },
+    `Approved by ${actor.name} — ${request.reason || "stock adjustment"}`,
+    reviewNote,
+  );
+
+  logActivity({
+    userId: actor.id,
+    action: "approve stock change",
+    entity: "product",
+    entityId: request.productId,
+    metadata: { productName: request.productName, productSku: request.productSku, from: request.currentQty, to: request.requestedQty, requestedBy: request.requestedByName, via },
+    req,
+  });
+};
+
 export const approveStockRequest = async (
   req: AuthRequest,
   res: Response,
@@ -355,33 +392,16 @@ export const approveStockRequest = async (
     const id = req.params.id as string;
     const { reviewNote } = req.body;
 
-    const request = await prisma.stockApprovalRequest.findUnique({
-      where: { id },
-    });
-    if (!request) throw new NotFoundError("Request not found");
-    if (request.status !== "PENDING")
-      throw new AppError("Request is no longer pending", 400);
-
     const admin = await prisma.user.findUnique({
       where: { id: req.user!.userId },
     });
-
-    // Apply the requested change to the live stock + mark approved atomically.
-    await applyApprovedRequest(
-      request,
+    await approveStockCore(
+      id,
       { id: req.user!.userId, name: admin?.name || "Admin" },
-      `Approved by ${admin?.name || "admin"} — ${request.reason || "stock adjustment"}`,
       reviewNote,
-    );
-
-    logActivity({
-      userId: req.user!.userId,
-      action: "approve stock change",
-      entity: "product",
-      entityId: request.productId,
-      metadata: { productName: request.productName, productSku: request.productSku, from: request.currentQty, to: request.requestedQty, requestedBy: request.requestedByName },
+      "app",
       req,
-    });
+    );
 
     res
       .status(200)
@@ -395,6 +415,41 @@ export const approveStockRequest = async (
 // POST /api/v1/stock-approvals/:id/reject
 // Admin rejects a request — stock is NOT changed
 // ─────────────────────────────────────────────────────────────────────────────
+export const rejectStockCore = async (
+  id: string,
+  actor: { id: string; name: string },
+  reviewNote?: string,
+  via: ApprovalVia = "app",
+  req?: Request,
+) => {
+  const request = await prisma.stockApprovalRequest.findUnique({
+    where: { id },
+  });
+  if (!request) throw new NotFoundError("Request not found");
+  if (request.status !== "PENDING")
+    throw new AppError("Request is no longer pending", 400);
+
+  await prisma.stockApprovalRequest.update({
+    where: { id },
+    data: {
+      status: "REJECTED",
+      reviewedBy: actor.id,
+      reviewedByName: actor.name,
+      reviewedAt: new Date(),
+      reviewNote: reviewNote || null,
+    },
+  });
+
+  logActivity({
+    userId: actor.id,
+    action: "reject stock change",
+    entity: "product",
+    entityId: request.productId,
+    metadata: { productName: request.productName, productSku: request.productSku, requestedBy: request.requestedByName, reviewNote, via },
+    req,
+  });
+};
+
 export const rejectStockRequest = async (
   req: AuthRequest,
   res: Response,
@@ -404,36 +459,16 @@ export const rejectStockRequest = async (
     const id = req.params.id as string;
     const { reviewNote } = req.body;
 
-    const request = await prisma.stockApprovalRequest.findUnique({
-      where: { id },
-    });
-    if (!request) throw new NotFoundError("Request not found");
-    if (request.status !== "PENDING")
-      throw new AppError("Request is no longer pending", 400);
-
     const admin = await prisma.user.findUnique({
       where: { id: req.user!.userId },
     });
-
-    await prisma.stockApprovalRequest.update({
-      where: { id },
-      data: {
-        status: "REJECTED",
-        reviewedBy: req.user!.userId,
-        reviewedByName: admin?.name || "Admin",
-        reviewedAt: new Date(),
-        reviewNote: reviewNote || null,
-      },
-    });
-
-    logActivity({
-      userId: req.user!.userId,
-      action: "reject stock change",
-      entity: "product",
-      entityId: request.productId,
-      metadata: { productName: request.productName, productSku: request.productSku, requestedBy: request.requestedByName, reviewNote },
+    await rejectStockCore(
+      id,
+      { id: req.user!.userId, name: admin?.name || "Admin" },
+      reviewNote,
+      "app",
       req,
-    });
+    );
 
     res.status(200).json({ success: true, message: "Request rejected" });
   } catch (error) {
