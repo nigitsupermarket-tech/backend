@@ -34,6 +34,7 @@ import quotationRoutes from "./routes/quotation.routes";
 import contactRoutes from "./routes/contact.routes";
 import draftRoutes from "./routes/draft.routes";
 import approvalLinkRoutes from "./routes/approvalLink.routes";
+import productRequestRoutes from "./routes/productRequest.routes";
 import { redactApprovalToken } from "./lib/redactUrl";
 
 // Import middleware
@@ -185,6 +186,7 @@ app.use(`${API_PREFIX}/quotations`, quotationRoutes);
 app.use(API_PREFIX, contactRoutes);
 app.use(`${API_PREFIX}/drafts`, draftRoutes);
 app.use(`${API_PREFIX}/approval-links`, approvalLinkRoutes);
+app.use(`${API_PREFIX}/product-requests`, productRequestRoutes);
 
 // ============================================
 // ERROR HANDLING

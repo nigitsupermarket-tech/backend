@@ -1492,3 +1492,40 @@ model ApprovalLink {
   @@index([requestType, requestId])
   @@map("approval_links")
 }
+
+// ============================================
+// PRODUCT REQUESTS
+// A shopper asks for a product that is out of stock, or for more than is
+// available. Created from the storefront (guests allowed); handled in the
+// admin "Product Requests" queue. No relation to Product on purpose: a
+// request must survive the product being edited or deleted, and carries a
+// snapshot of the name/SKU/stock at the time.
+// ============================================
+model ProductRequest {
+  id             String    @id @default(auto()) @map("_id") @db.ObjectId
+  productId      String    @db.ObjectId
+  productName    String
+  productSku     String?
+  variationId    String?   @db.ObjectId
+  variationLabel String?
+  kind           String    // OUT_OF_STOCK | MORE_QUANTITY (decided server-side)
+  requestedQty   Float
+  availableQty   Float     // stock at the moment of the request
+  unit           String?   // e.g. "kg" for scalable products
+  userId         String?   @db.ObjectId
+  name           String
+  email          String?
+  phone          String?
+  note           String?
+  status         String    @default("PENDING") // PENDING | FULFILLED | DECLINED
+  handledBy      String?   @db.ObjectId
+  handledByName  String?
+  handledAt      DateTime?
+  adminNote      String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+
+  @@index([status, createdAt])
+  @@index([productId])
+  @@map("product_requests")
+}
