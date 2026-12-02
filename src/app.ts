@@ -183,10 +183,12 @@ app.use(`${API_PREFIX}/pos`, posRoutes);
 app.use(`${API_PREFIX}/wishlist`, wishlistRoutes);
 app.use(`${API_PREFIX}/consultations`, consultationRoutes);
 app.use(`${API_PREFIX}/quotations`, quotationRoutes);
-app.use(API_PREFIX, contactRoutes);
-app.use(`${API_PREFIX}/drafts`, draftRoutes);
+// Public endpoints MUST be mounted before contactRoutes: it sits at the bare
+// prefix and applies protect+staffOrAdmin to everything mounted after it.
 app.use(`${API_PREFIX}/approval-links`, approvalLinkRoutes);
 app.use(`${API_PREFIX}/product-requests`, productRequestRoutes);
+app.use(API_PREFIX, contactRoutes);
+app.use(`${API_PREFIX}/drafts`, draftRoutes);
 
 // ============================================
 // ERROR HANDLING
