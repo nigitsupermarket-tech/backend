@@ -966,3 +966,4 @@ export const getOrdersByStatus = async (
     next(error);
   }
 };
+// ─── GET /api/v1/analytics/promotions ───────────────────────────────────────
