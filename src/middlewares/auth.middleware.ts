@@ -9,6 +9,7 @@ export interface TokenPayload {
   userId: string;
   email: string;
   role: string;
+  apps?: string[];
 }
 
 export interface AuthRequest extends Request {
@@ -43,6 +44,16 @@ export const restrictTo = (...roles: string[]) => {
     if (!req.user) return next(new AppError("Not authorized", 401));
     if (!roles.includes(req.user.role))
       return next(new AppError("You do not have permission", 403));
+    // Staff limited to other apps (e.g. warehouse-only) must not use the
+    // supermarket admin API with their token. Admin/accountant are exempt;
+    // tokens issued before appAccess existed carry no claim and are allowed.
+    const apps = req.user.apps;
+    if (
+      Array.isArray(apps) &&
+      !["ADMIN", "ACCOUNTANT"].includes(req.user.role) &&
+      !apps.includes("SUPERMARKET")
+    )
+      return next(new AppError("You do not have access to this app", 403));
     next();
   };
 };

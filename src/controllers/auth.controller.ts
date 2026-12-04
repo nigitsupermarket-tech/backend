@@ -1,9 +1,11 @@
 import { Request, Response, NextFunction } from "express";
+import { recordActivity } from "../services/warehouseActivity.service";
 import bcrypt from "bcryptjs";
 import { v4 as uuidv4 } from "uuid";
 import prisma from "../config/database";
 import { generateTokens, verifyRefreshToken } from "../utils/jwt";
 import { log as logActivity } from "../utils/activityLogger";
+import { canEnterApp, effectiveAppAccess, isApp } from "../lib/appAccess";
 import {
   AppError,
   UnauthorizedError,
@@ -108,6 +110,31 @@ async function rotateRefreshToken(
   });
 }
 
+// ─── Warehouse session (separate slot) ────────────────────────────────────────
+// The warehouse app keeps its own refresh-token slot and never uses the shared cookies, so
+// signing in or out of the supermarket (or any other app) cannot end a warehouse session,
+// and vice versa. Clients of that app send { app: "WAREHOUSE" } and keep tokens themselves.
+// The restaurant app works the same way, with its own slot.
+const isWarehouseApp = (app: unknown) => app === "WAREHOUSE" || app === "RESTAURANT";
+type Slot = { token: string; prev: string; prevExp: string };
+const slotOf = (app: unknown): Slot =>
+  app === "RESTAURANT"
+    ? { token: "restaurantRefreshToken", prev: "previousRestaurantRefreshToken", prevExp: "previousRestaurantRefreshExpiresAt" }
+    : { token: "warehouseRefreshToken", prev: "previousWarehouseRefreshToken", prevExp: "previousWarehouseRefreshExpiresAt" };
+
+async function rotateWarehouseRefreshToken(userId: string, oldToken: string, newToken: string, app?: unknown) {
+  const f = slotOf(app);
+  await prisma.user.update({
+    where: { id: userId },
+    data: { [f.token]: newToken, [f.prev]: oldToken, [f.prevExp]: new Date(Date.now() + REFRESH_GRACE_WINDOW_MS) },
+  });
+}
+function isValidWarehouseRefreshToken(user: any, token: string, app?: unknown): boolean {
+  const f = slotOf(app);
+  if (user[f.token] && user[f.token] === token) return true;
+  return !!user[f.prev] && user[f.prev] === token && !!user[f.prevExp] && new Date(user[f.prevExp]).getTime() > Date.now();
+}
+
 // ─── Register ─────────────────────────────────────────────────────────────────
 
 export const register = async (
@@ -204,7 +231,7 @@ export const login = async (
   next: NextFunction,
 ): Promise<void> => {
   try {
-    const { email, password } = req.body;
+    const { email, password, app } = req.body;
 
     const user = await prisma.user.findUnique({ where: { email } });
 
@@ -220,20 +247,36 @@ export const login = async (
       );
     }
 
+    // App gate: a client app names itself ("WAREHOUSE", "SUPERMARKET"…).
+    // Staff without that app on their list are refused — same message as a
+    // bad password would leak nothing, but this one is helpful to real staff.
+    if (app !== undefined) {
+      if (!isApp(app) || !canEnterApp(user.role, user.appAccess as string[], app)) {
+        throw new AppError("Your account does not have access to this app", 403);
+      }
+    }
+
     const { accessToken, refreshToken } = generateTokens({
       userId: user.id,
       email: user.email,
       role: user.role,
+      apps: effectiveAppAccess(user.role, user.appAccess as string[]),
     });
 
-    // Persist the new refresh token in DB
+    // Persist the new refresh token in DB (the warehouse app has its own slot and no cookies)
+    const warehouse = isWarehouseApp(app);
     await prisma.user.update({
       where: { id: user.id },
-      data: { refreshToken, lastLogin: new Date() },
+      data: warehouse
+        ? { [slotOf(app).token]: refreshToken, [slotOf(app).prev]: null, [slotOf(app).prevExp]: null, lastLogin: new Date() }
+        : { refreshToken, lastLogin: new Date() },
     });
 
     // ✅ Set both tokens as httpOnly cookies (30-day refresh)
-    setAuthCookies(res, accessToken, refreshToken);
+    if (!warehouse) setAuthCookies(res, accessToken, refreshToken);
+
+    // The warehouse app has its own activity log; the line is written before the reply (serverless hosts can cut off later work).
+    if (app === "WAREHOUSE") await recordActivity({ userId: user.id, userName: user.name, userRole: user.role, action: "LOGIN", entity: "session", summary: `${user.name} signed in`, ip: (req.headers?.["x-forwarded-for"] as string | undefined)?.split(",")[0]?.trim() || req.socket?.remoteAddress || null });
 
     logActivity({
       userId: user.id,
@@ -253,6 +296,7 @@ export const login = async (
           email: user.email,
           role: user.role,
           image: user.image,
+          appAccess: effectiveAppAccess(user.role, user.appAccess as string[]),
         },
         accessToken,
         refreshToken,
@@ -273,12 +317,19 @@ export const logout = async (
   try {
     if (!req.user) throw new UnauthorizedError();
 
-    await prisma.user.update({
-      where: { id: req.user.userId },
-      data: { refreshToken: null },
-    });
-
-    clearAuthCookies(res);
+    if (isWarehouseApp(req.body?.app)) {
+      const who: any = await prisma.user.update({
+        where: { id: req.user.userId },
+        data: { [slotOf(req.body?.app).token]: null, [slotOf(req.body?.app).prev]: null, [slotOf(req.body?.app).prevExp]: null },
+      });
+      if (req.body?.app === "WAREHOUSE") await recordActivity({ userId: req.user.userId, userName: who?.name ?? "Unknown", userRole: who?.role, action: "LOGOUT", entity: "session", summary: `${who?.name ?? "Someone"} signed out` });
+    } else {
+      await prisma.user.update({
+        where: { id: req.user.userId },
+        data: { refreshToken: null },
+      });
+      clearAuthCookies(res);
+    }
 
     logActivity({
       userId: req.user.userId,
@@ -312,18 +363,22 @@ export const refreshToken = async (
   next: NextFunction,
 ): Promise<void> => {
   try {
+    // The warehouse app sends its own token in the body and is checked against its own slot —
+    // a supermarket cookie in the same browser must never be mistaken for it.
+    const warehouse = isWarehouseApp(req.body?.app);
     // Accept token from cookie (preferred) or request body (fallback for mobile)
-    const token = req.cookies?.refreshToken || req.body?.refreshToken;
+    const token = warehouse ? req.body?.refreshToken : req.cookies?.refreshToken || req.body?.refreshToken;
 
     if (!token) throw new UnauthorizedError("Refresh token not provided");
 
-    const decoded = verifyRefreshToken(token);
+    let decoded;
+    try { decoded = verifyRefreshToken(token); } catch { throw new UnauthorizedError("Invalid refresh token"); }
 
     const user = await prisma.user.findUnique({
       where: { id: decoded.userId },
     });
 
-    if (!user || !isValidRefreshToken(user, token)) {
+    if (!user || !(warehouse ? isValidWarehouseRefreshToken(user as any, token, req.body?.app) : isValidRefreshToken(user, token))) {
       throw new UnauthorizedError("Invalid refresh token");
     }
 
@@ -331,15 +386,17 @@ export const refreshToken = async (
       userId: user.id,
       email: user.email,
       role: user.role,
+      apps: effectiveAppAccess(user.role, user.appAccess as string[]),
     });
 
     // ✅ Rolling: save the new refresh token, keeping the old one valid for
     // a short grace window (see rotateRefreshToken above) instead of
     // invalidating it immediately.
-    await rotateRefreshToken(user.id, token, tokens.refreshToken);
+    if (warehouse) await rotateWarehouseRefreshToken(user.id, token, tokens.refreshToken, req.body?.app);
+    else await rotateRefreshToken(user.id, token, tokens.refreshToken);
 
     // ✅ Re-set cookies with fresh 30-day window
-    setAuthCookies(res, tokens.accessToken, tokens.refreshToken);
+    if (!warehouse) setAuthCookies(res, tokens.accessToken, tokens.refreshToken);
 
     res.status(200).json({
       success: true,
@@ -396,6 +453,7 @@ export const silentRefresh = async (
         phone: true,
         image: true,
         role: true,
+        appAccess: true,
         emailVerified: true,
         refreshToken: true,
         previousRefreshToken: true,
@@ -417,6 +475,7 @@ export const silentRefresh = async (
       userId: user.id,
       email: user.email,
       role: user.role,
+      apps: effectiveAppAccess(user.role, user.appAccess as string[]),
     });
 
     // Rolling: save new refresh token, keeping the old one valid briefly
@@ -658,6 +717,7 @@ export const getMe = async (
         phone: true,
         image: true,
         role: true,
+        appAccess: true,
         emailVerified: true,
         customerSegment: true,
         totalSpent: true,
@@ -668,7 +728,10 @@ export const getMe = async (
 
     if (!user) throw new NotFoundError("User not found");
 
-    res.status(200).json({ success: true, data: { user } });
+    res.status(200).json({
+      success: true,
+      data: { user: { ...user, appAccess: effectiveAppAccess(user.role, user.appAccess as string[]) } },
+    });
   } catch (error) {
     next(error);
   }

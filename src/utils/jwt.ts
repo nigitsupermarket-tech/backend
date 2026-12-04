@@ -1,9 +1,12 @@
 import jwt, { Secret, SignOptions } from "jsonwebtoken";
+import { randomUUID } from "crypto";
 
 export interface TokenPayload {
   userId: string;
   email: string;
   role: string;
+  /** Apps this user may use (see lib/appAccess). Absent on pre-existing tokens. */
+  apps?: string[];
 }
 
 const JWT_SECRET: Secret =
@@ -30,7 +33,8 @@ export function generateAccessToken(payload: TokenPayload): string {
 }
 
 export function generateRefreshToken(payload: TokenPayload): string {
-  return jwt.sign(payload, JWT_REFRESH_SECRET, {
+  // jti makes every refresh token unique, even two issued in the same second.
+  return jwt.sign({ ...payload, jti: randomUUID() }, JWT_REFRESH_SECRET, {
     expiresIn: JWT_REFRESH_EXPIRES_IN,
   });
 }

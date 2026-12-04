@@ -35,6 +35,10 @@ import contactRoutes from "./routes/contact.routes";
 import draftRoutes from "./routes/draft.routes";
 import approvalLinkRoutes from "./routes/approvalLink.routes";
 import productRequestRoutes from "./routes/productRequest.routes";
+import warehouseRoutes from "./routes/warehouse.routes";
+import warehouseSuggestionRoutes from "./routes/warehouseSuggestions.routes";
+import restaurantRoutes from "./routes/restaurant.routes";
+import emailSettingsRoutes from "./routes/emailSettings.routes";
 import { redactApprovalToken } from "./lib/redactUrl";
 
 // Import middleware
@@ -86,6 +90,10 @@ const allowedOrigins = [
   process.env.CLIENT_URL_2,
   process.env.CLIENT_URL_3,
   process.env.CLIENT_URL_4,
+  process.env.WAREHOUSE_URL, // warehouse.nigittriple.com (Cloudflare Pages)
+  process.env.RESTAURANT_URL, // littlesicily.nigittriple.com (Cloudflare Pages)
+  process.env.WAREHOUSE_URL2, // warehouse.nigittriple.com (Cloudflare Pages)
+  process.env.RESTAURANT_URL2, // littlesicily.nigittriple.com (Cloudflare Pages)
 ]
   .filter(Boolean)
   .map((url) => normalizeOrigin(url) as string);
@@ -187,6 +195,10 @@ app.use(`${API_PREFIX}/quotations`, quotationRoutes);
 // prefix and applies protect+staffOrAdmin to everything mounted after it.
 app.use(`${API_PREFIX}/approval-links`, approvalLinkRoutes);
 app.use(`${API_PREFIX}/product-requests`, productRequestRoutes);
+app.use(`${API_PREFIX}/warehouse`, warehouseRoutes);
+app.use(`${API_PREFIX}/warehouse-suggestions`, warehouseSuggestionRoutes);
+app.use(`${API_PREFIX}/restaurant`, restaurantRoutes);
+app.use(`${API_PREFIX}/email-settings`, emailSettingsRoutes);
 app.use(API_PREFIX, contactRoutes);
 app.use(`${API_PREFIX}/drafts`, draftRoutes);
 

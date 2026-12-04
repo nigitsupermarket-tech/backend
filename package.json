@@ -5,7 +5,7 @@
   "main": "dist/server.js",
   "scripts": {
     "dev": "nodemon src/server.ts",
-       "publish:scale-goods": "ts-node scripts/publish-scale-goods.ts",
+    "publish:scale-goods": "ts-node scripts/publish-scale-goods.ts",
     "postinstall": "prisma generate",
     "build": "prisma generate && tsc",
     "vercel-build": "prisma generate && tsc",
@@ -15,6 +15,11 @@
     "postprisma:push": "npm run fix-cart-indexes",
     "prisma:studio": "prisma studio",
     "prisma:seed": "ts-node prisma/seed.ts",
+    "seed:warehouse": "ts-node scripts/seed-warehouse.ts",
+    "seed:warehouse:more": "ts-node scripts/seed-warehouse-more.ts",
+    "seed:warehouse:currencies": "ts-node scripts/seed-warehouse-currencies.ts",
+    "seed:warehouse:routes": "ts-node scripts/seed-warehouse-routes.ts",
+    "reverse:warehouse:import": "ts-node scripts/reverse-warehouse-import.ts",
     "backfill:order-stock": "ts-node scripts/backfill-order-stock.ts",
     "backfill:scalable-flag": "ts-node scripts/backfill-scalable-flag.ts",
     "backfill:scale-import-precision": "ts-node scripts/backfill-scale-import-precision.ts",
@@ -24,7 +29,9 @@
     "backfill:freeze-pending-deletes": "ts-node scripts/backfill-freeze-existing-pending-deletes.ts",
     "fix-cart-indexes": "ts-node scripts/fix-cart-indexes.ts",
     "cleanup:dot-zero-barcodes": "ts-node scripts/strip-dot-zero-barcodes.ts",
-    "test:barcode": "ts-node tests/barcode.test.ts"
+    "test:barcode": "ts-node tests/barcode.test.ts",
+    "seed:restaurant:menu": "ts-node scripts/seed-restaurant-menu.ts",
+    "images:warehouse": "ts-node scripts/attach-warehouse-product-images.ts"
   },
   "keywords": [
     "ecommerce",
@@ -34,6 +41,8 @@
   "author": "Calstins Ltd",
   "license": "PROPRIETARY",
   "dependencies": {
+    "@aws-sdk/client-s3": "^3.1183.0",
+    "@aws-sdk/s3-request-presigner": "^3.1183.0",
     "@prisma/client": "^6.2.0",
     "@types/quill": "^2.0.14",
     "axios": "^1.7.9",

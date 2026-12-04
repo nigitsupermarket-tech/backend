@@ -21,6 +21,17 @@ enum UserRole {
   SALES
   MANAGER
   ACCOUNTANT
+  WAREHOUSE
+  WAITER
+  KITCHEN
+}
+
+// Which client apps a staff member may sign in to (ADMIN/ACCOUNTANT: all).
+// Enforced server-side — see src/lib/appAccess.ts.
+enum AppAccess {
+  WAREHOUSE
+  SUPERMARKET
+  RESTAURANT
 }
 
 model User {
@@ -33,6 +44,7 @@ model User {
   image             String?
   password          String
   role              UserRole  @default(CUSTOMER)
+  appAccess         AppAccess[]
   refreshToken      String?
   // Grace window for rotating refresh tokens: when a refresh token is
   // rotated, the previous one is kept valid for a short window so a
@@ -41,6 +53,17 @@ model User {
   // hard-logged-out just because it lost the rotation race.
   previousRefreshToken           String?
   previousRefreshTokenExpiresAt  DateTime?
+  // The warehouse app keeps its OWN refresh-token slot so signing in there never
+  // invalidates the same person's supermarket session (and vice-versa).
+  warehouseRefreshToken          String?
+  // Warehouse locations this person may operate in. Empty = no limit (admins and managers: whole company).
+  warehouseLocationIds           String[] @db.ObjectId
+  previousWarehouseRefreshToken  String?
+  previousWarehouseRefreshExpiresAt DateTime?
+  // The restaurant app has its own session slot too (same reasoning as the warehouse one).
+  restaurantRefreshToken          String?
+  previousRestaurantRefreshToken  String?
+  previousRestaurantRefreshExpiresAt DateTime?
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
   lastLogin         DateTime?
@@ -340,7 +363,8 @@ model Product {
   // Nutritional / Food Info
   netWeight         String?       // e.g., "500g", "1L", "250ml"
   packageSize       String?       // e.g., "Pack of 6", "24 bottles/carton"
-  unitsPerCarton    Int?          // How many units per carton (like Bell Italia)
+  unitsPerCarton    Int?          // How many pieces in one pack unit (like Bell Italia). Despite the name it is "per packUnitName".
+  packUnitName      String?       // What that count is per: Carton, Pack, Crate, Dozen… (from the warehouse Unit Types). Empty = Carton.
   origin            String?       // Country of origin e.g., "Made in Nigeria"
   ingredients       String?       // Ingredient list
   allergens         String[]      // e.g., ["Nuts", "Gluten", "Dairy"]
@@ -421,6 +445,14 @@ scalePresets    Float[]   @default([])   // LEGACY: bare quantity presets. Super
   // `null` (treated as "not frozen" everywhere this is read) instead.
   pendingDeleteRequest Boolean?   @default(false)
 
+  // Set only on a DRAFT product that the warehouse opening-stock import created: "imp:<importId>:<row>". It lets a retried
+  // import find the products it already made (instead of making them twice) and lets the import be reversed cleanly.
+  importRef         String?
+
+  // Optional link to the warehouse catalogue item this store product was created from (picked as a suggestion).
+  // Only informational: warehouse stock never reaches the store through it, and nothing matches products automatically.
+  warehouseProductId String?      @db.ObjectId
+
   // Analytics
   viewCount         Int           @default(0)
   salesCount        Int           @default(0)
@@ -440,7 +472,60 @@ scalePresets    Float[]   @default([])   // LEGACY: bare quantity presets. Super
   posOrderItems     POSOrderItem[]
   variations        ProductVariation[]
 
+  @@index([importRef])
+  @@index([warehouseProductId])
   @@map("products")
+}
+
+// ============================================
+// WAREHOUSE CATALOGUE — the warehouse's own product list (independent of the store's products)
+// ============================================
+// The warehouse creates and owns these. Batches, movements, POs, invoices and stocktakes point at them.
+// The store/POS never lists them; the store's "Add product" form can offer them as SUGGESTIONS to pre-fill from.
+// Categories and brands are the same shared lists. No prices or store fields live here (prices: WarehouseProductPrice).
+model WarehouseProduct {
+  id                  String   @id @default(auto()) @map("_id") @db.ObjectId
+  name                String
+  sku                 String   @unique
+  barcode             String?
+  description         String   @default("")
+  shortDescription    String?
+  categoryId          String   @db.ObjectId
+  brandId             String?  @db.ObjectId
+  images              String[]
+  tags                String[]
+  allergens           String[]
+  netWeight           String?
+  packageSize         String?
+  unitsPerCarton      Int?
+  packUnitName        String?
+  origin              String?
+  ingredients         String?
+  servingSize         String?
+  servingsPerPack     String?
+  storageInstructions String?
+  shelfLifeDays       Int?
+  requiresRefrigeration Boolean @default(false)
+  requiresFreezing    Boolean  @default(false)
+  isOrganic           Boolean  @default(false)
+  isHalal             Boolean  @default(false)
+  isKosher            Boolean  @default(false)
+  isVegan             Boolean  @default(false)
+  isGlutenFree        Boolean  @default(false)
+  naifdaNumber        String?
+  weight              Float?
+  length              Float?
+  width               Float?
+  height              Float?
+  status              String   @default("ACTIVE")
+  importRef           String?
+  createdAt           DateTime @default(now())
+  updatedAt           DateTime @updatedAt
+
+  @@index([categoryId])
+  @@index([barcode])
+  @@index([importRef])
+  @@map("warehouse_products")
 }
 
 // ============================================
@@ -1480,7 +1565,7 @@ model UserDraftState {
 // ============================================
 model ApprovalLink {
   id             String    @id @default(auto()) @map("_id") @db.ObjectId
-  requestType    String    // STOCK | VOID | PRODUCT_DELETE
+  requestType    String    // STOCK | VOID | PRODUCT_DELETE | WAREHOUSE
   requestId      String    @db.ObjectId
   tokenHash      String    @unique
   recipientEmail String
@@ -1528,4 +1613,1043 @@ model ProductRequest {
   @@index([status, createdAt])
   @@index([productId])
   @@map("product_requests")
+}
+
+// ============================================================================
+// WAREHOUSE (separate client app on warehouse.<domain>; same backend)
+// Warehouse stock is kept SEPARATE from the store's Product.stockQuantity.
+// Goods move warehouse → store only through an approved WarehouseInvoice.
+// Money: every amount ending in "Ngn" is in the base currency (NGN).
+// ============================================================================
+
+model WarehouseSetting {
+  id                  String   @id @default(auto()) @map("_id") @db.ObjectId
+  baseCurrency        String   @default("NGN")
+  // MANUAL: the default rate per currency is whatever an admin/accountant set.
+  // API: a refresh pulls the latest rate and makes it the default.
+  exchangeRateMode    String   @default("MANUAL")
+  exchangeRateApiUrl  String?  // template, {BASE} replaced; default open.er-api.com
+  // Upload kinds an admin made mandatory, e.g. ["PO_SUPPLIER_INVOICE"].
+  requiredUploads     String[]
+  expiryAlertDays     Int      @default(60)
+  defaultMarkupPct    Float    @default(25)
+  invoicePrefix       String   @default("WINV")
+  // Shelf & line tracking is optional. Off (null/false) until an admin switches it on.
+  // Optional on purpose: documents created before this field existed have no value.
+  useShelves          Boolean?
+  // Controls (all optional; null = the safe default noted beside each).
+  requireVerification Boolean?   // receipts/dispatches must be verified by a manager before the owner decides (default off)
+  evidenceRequired    String[]   // adjustment categories that must carry a photo/document (default none)
+  highValueWriteoffNgn Float?    // write-offs/corrections at or above this need evidence + confirmation (default 100000)
+  locationAccess      Boolean?   // limit warehouse staff to the locations they are assigned (default off)
+  alertConfig         Json?      // thresholds for the suspicious-activity alerts
+  updatedBy           String?  @db.ObjectId
+  updatedAt           DateTime @updatedAt
+
+  @@map("warehouse_settings")
+}
+
+model ExchangeRate {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  currency     String   // ISO code, e.g. EUR
+  rateNgn      Float    // NGN per 1 unit of `currency`
+  // The sign (€, $, £…) and full name. Optional so rows made before these existed stay valid.
+  symbol       String?
+  currencyName String?
+  source       String   @default("MANUAL") // MANUAL | API
+  isDefault    Boolean  @default(false)    // the rate new documents use
+  note         String?
+  setBy        String?  @db.ObjectId
+  setByName    String?
+  effectiveAt  DateTime @default(now())
+  createdAt    DateTime @default(now())
+
+  @@index([currency, isDefault])
+  @@index([currency, effectiveAt])
+  @@map("exchange_rates")
+}
+
+model UnitType {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  name        String   @unique   // Carton
+  code        String   @unique   // CTN
+  piecesPer   Float    @default(1) // default pieces in one of this unit (24 for a carton)
+  isActive    Boolean  @default(true)
+  sortOrder   Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("unit_types")
+}
+
+model WarehouseLocation {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  code        String   @unique   // WH01
+  name        String
+  kind        String   @default("WAREHOUSE") // WAREHOUSE | TRANSIT | QUARANTINE | DAMAGED
+  address     String?
+  capacity    Float?   // pieces
+  siteLead    String?
+  condition   String?  // Ambient, 18°C Controlled…
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("warehouse_locations")
+}
+
+model Supplier {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  name      String
+  country   String?
+  currency  String   @default("NGN")
+  contact   String?
+  email     String?
+  phone     String?
+  address   String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("suppliers")
+}
+
+// Reusable surcharge definitions (freight, customs, storage…). A PO copies a
+// rule into one of its lines so later edits to the rule never rewrite history.
+model SurchargeRule {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  name        String
+  category    String   @default("OTHER") // FREIGHT | CUSTOMS | STORAGE | LOGISTICS | OTHER
+  // How the amount is spread across PO lines:
+  // WEIGHT | VALUE | VOLUME | PER_UNIT (per piece) | PER_PACK (per carton) | EQUAL (split evenly)
+  method      String   @default("VALUE")
+  defaultAmount Float?
+  currency    String   @default("NGN")
+  requiresDocument Boolean @default(false)
+  description String?
+  isActive    Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@map("surcharge_rules")
+}
+
+type POItem {
+  productId     String   @db.ObjectId
+  sku           String
+  name          String
+  unitTypeId    String?
+  unitName      String   // Carton
+  piecesPerUnit Float    // pieces in one unit
+  unitQty       Float    // how many units ordered
+  unitCost      Float    // supplier cost per PIECE in the PO currency (FOB)
+  weightKg      Float?   // per piece
+  volumeCbm     Float?   // per piece
+  receivedPieces Float   @default(0)
+}
+
+type POSurcharge {
+  ruleId     String?
+  name       String
+  category   String
+  method     String
+  amount     Float    // in `currency`
+  currency   String
+  amountNgn  Float
+  attachmentIds String[]
+}
+
+model PurchaseOrder {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  poNumber      String   @unique
+  supplierId    String?  @db.ObjectId
+  supplierName  String
+  // DRAFT | PENDING_APPROVAL | APPROVED | PARTIALLY_RECEIVED | RECEIVED | CANCELLED | CLOSED_SHORT (partly received, the rest cancelled)
+  status        String   @default("DRAFT")
+  currency      String   @default("NGN")
+  exchangeRate  Float    @default(1) // NGN per 1 unit of `currency`, frozen at creation/update
+  destinationId String?  @db.ObjectId
+  destinationName String?
+  originNote    String?
+  routeId       String?  @db.ObjectId   // WarehouseRoute; originNote keeps its name for printing
+  rateId        String?  @db.ObjectId   // the ExchangeRate row this PO's rate was taken from
+  expectedDate  DateTime?
+  notes         String?
+  unitDisplay   String   @default("ITEM") // ITEM | GROUP — how units show on the printed PO
+  cancelReason  String?
+  cancelledBy   String?  @db.ObjectId
+  cancelledByName String?
+  cancelledAt   DateTime?
+  items         POItem[]
+  surcharges    POSurcharge[]
+  attachmentIds String[]
+  createdBy     String   @db.ObjectId
+  createdByName String
+  approvedBy    String?  @db.ObjectId
+  approvedByName String?
+  approvedAt    DateTime?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([status, createdAt])
+  @@map("purchase_orders")
+}
+
+model WarehouseBatch {
+  id           String    @id @default(auto()) @map("_id") @db.ObjectId
+  productId    String    @db.ObjectId
+  sku          String
+  productName  String
+  locationId   String    @db.ObjectId
+  locationName String
+  batchNo      String
+  expiryDate   DateTime?
+  qty          Float     // pieces on hand
+  costNgn      Float     // landed cost per piece
+  poId         String?   @db.ObjectId
+  poNumber     String?
+  status       String    @default("ACTIVE") // ACTIVE | QUARANTINE | DAMAGED | DEPLETED
+  // Exact place inside the location (shelf + line). Optional: legacy/unplaced stock has none.
+  binId        String?   @db.ObjectId
+  shelf        String?
+  line         String?
+  // Stable key of the import line / receipt line that created this batch, so a retry can find it again.
+  refKey       String?
+  receivedAt   DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@index([refKey])
+  @@index([binId])
+  @@index([productId, locationId])
+  @@index([expiryDate])
+  @@map("warehouse_batches")
+}
+
+model WarehouseMovement {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  movementNo   String   @unique
+  // PURCHASE_RECEIPT | INTERNAL_TRANSFER | BIN_RELOCATION | STORE_DISPATCH | DAMAGE_WRITEOFF | EXPIRY_WRITEOFF | ADJUSTMENT | OPENING_BALANCE
+  // | STOCKTAKE_VARIANCE | OPENING_BALANCE_CORRECTION | OTHER_AUTHORIZED_ADJUSTMENT | REVERSAL
+  type         String
+  productId    String   @db.ObjectId
+  sku          String
+  productName  String
+  batchId      String?  @db.ObjectId
+  batchNo      String?
+  fromName     String?
+  toName       String?
+  fromBin      String?  // "A-3" (shelf-line)
+  toBin        String?
+  qty          Float    // pieces; negative = stock left the warehouse
+  refType      String?
+  refId        String?
+  note         String?
+  performedBy  String   @db.ObjectId    // the executor
+  performedByName String
+  // Ledger trail. performedBy* is who executed it; these say who asked and who authorised it.
+  // All optional so every older movement stays valid. Movements are never edited or deleted:
+  // a mistake is undone by a REVERSAL movement that points back at the original (reversalOf).
+  approvalId   String?  @db.ObjectId
+  requestedBy  String?  @db.ObjectId
+  requestedByName String?
+  approvedBy   String?  @db.ObjectId
+  approvedByName String?
+  sourceLocationId String? @db.ObjectId
+  destinationLocationId String? @db.ObjectId
+  idempotencyKey String?
+  grnId        String?  @db.ObjectId
+  reversalOf   String?  @db.ObjectId
+  evidenceIds  String[]
+  qtyBefore    Float?   // batch balance before / after this movement
+  qtyAfter     Float?
+  createdAt    DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([productId])
+  @@index([batchId])
+  @@index([approvalId])
+  @@index([idempotencyKey])
+  @@map("warehouse_movements")
+}
+
+type InvoiceItem {
+  productId     String   @db.ObjectId
+  sku           String
+  name          String
+  unitTypeId    String?
+  unitName      String
+  piecesPerUnit Float
+  unitQty       Float
+  pieces        Float
+  unitPrice     Float    // transfer price per PIECE (NGN)
+  lineTotal     Float
+}
+
+// Warehouse → store dispatch. Approved by an admin (dashboard or email link);
+// approval deducts warehouse batches (earliest expiry first) and adds the
+// pieces to the store's Product.stockQuantity.
+model WarehouseInvoice {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  invoiceNo     String   @unique
+  status        String   @default("DRAFT") // DRAFT | PENDING_APPROVAL | APPROVED | REJECTED | CANCELLED | DISPATCHED | PARTIALLY_RECEIVED | RECEIVED | CLOSED
+  fromLocationId String  @db.ObjectId
+  fromName      String
+  toName        String   @default("Supermarket")
+  outletId      String?  @db.ObjectId   // WarehouseOutlet
+  // SUPERMARKET | RESTAURANT | OTHER. Only SUPERMARKET (or empty, for older invoices)
+  // adds the pieces to Product.stockQuantity when approved.
+  toType        String?
+  unitDisplay   String   @default("ITEM") // ITEM | GROUP
+  items         InvoiceItem[]
+  totalNgn      Float    @default(0)
+  notes         String?
+  attachmentIds String[]
+  createdBy     String   @db.ObjectId
+  createdByName String
+  approvedBy    String?  @db.ObjectId
+  approvedByName String?
+  approvedAt    DateTime?
+  approvalId    String?  @db.ObjectId // the approval that authorised it (restaurant transfers: carried onto the dispatch movements)
+  rejectNote    String?
+  // ── Restaurant transfer lifecycle (all optional: older invoices simply do not have them) ──
+  // DRAFT → PENDING_APPROVAL → APPROVED → DISPATCHED → PARTIALLY_RECEIVED | RECEIVED → CLOSED
+  // lifecycle = "TRANSFER" marks an invoice to a RESTAURANT outlet made under this flow: approving it only AUTHORISES
+  // the goods; the warehouse stock leaves at the explicit dispatch step. Without it (supermarket and older invoices)
+  // approval still deducts the stock exactly as before. `items` is never changed after dispatch; what really left is
+  // kept next to it in `dispatchedItems`.
+  lifecycle     String?
+  dispatchedAt  DateTime?
+  dispatchedBy  String?  @db.ObjectId
+  dispatchedByName String?
+  dispatchNote  String?
+  dispatchEvidenceIds String[]
+  dispatchedItems Json?
+  receiptCount  Int?     // bumped on every receipt; the compare-and-set that stops two receipts landing at once
+  receivedAt    DateTime?
+  closedAt      DateTime?
+  closedByName  String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([status, createdAt])
+  @@index([toType, status])
+  @@map("warehouse_invoices")
+}
+
+// One row per action a restricted role asked for. Holds the exact action and
+// payload; an admin approving (dashboard or email link) executes it.
+model WarehouseApproval {
+  id              String   @id @default(auto()) @map("_id") @db.ObjectId
+  // PO_SUBMIT | PO_RECEIVE | TRANSFER | RELOCATE | ADJUSTMENT | STORE_INVOICE | PRODUCT_SAVE | PRICE_SYNC | IMPORT | DELETE_RECORD
+  action          String
+  summary         String
+  payload         Json
+  // PENDING → PROCESSING → APPLIED (stock changed and recorded) | FAILED (retry or reject) ; or REJECTED.
+  // Older rows say APPROVED, which means the same as APPLIED.
+  status          String   @default("PENDING")
+  reference       String?  // PO / invoice / GRN / stocktake number shown in the queue
+  details         Json?    // what will happen, in plain terms: lines, location, value, reason, evidence
+  evidenceIds     String[]
+  attempts        Int?
+  processingAt    DateTime?
+  appliedAt       DateTime?
+  failureReason   String?
+  verifiedBy      String?  @db.ObjectId
+  verifiedByName  String?
+  verifiedAt      DateTime?
+  verifyNote      String?
+  requestedBy     String   @db.ObjectId
+  requestedByName String
+  requestedByRole String
+  reviewedBy      String?  @db.ObjectId
+  reviewedByName  String?
+  reviewedAt      DateTime?
+  reviewNote      String?
+  createdAt       DateTime @default(now())
+
+  @@index([status, createdAt])
+  @@map("warehouse_approvals")
+}
+
+// Document stored in Cloudflare R2 (invoice, receipt, proof…). The file goes
+// browser → R2 via a presigned URL; only metadata lives here.
+model Attachment {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  kind         String   // PO_SUPPLIER_INVOICE | SURCHARGE_RECEIPT | GOODS_RECEIPT | DISPATCH_PROOF | ADJUSTMENT_EVIDENCE | OTHER
+  key          String   @unique
+  fileName     String
+  contentType  String
+  size         Int
+  uploadedBy   String   @db.ObjectId
+  confirmed    Boolean  @default(false)
+  createdAt    DateTime @default(now())
+
+  @@index([kind])
+  @@map("attachments")
+}
+
+// ── Route / consignment notes (where a PO ships from → to) ───────────────────
+model WarehouseRoute {
+  id              String   @id @default(auto()) @map("_id") @db.ObjectId
+  name            String   @unique   // "Genoa, IT → Lagos"
+  origin          String?
+  destination     String?
+  mode            String   @default("SEA") // SEA | AIR | ROAD | RAIL
+  transitDays     Int?
+  consignmentNote String?
+  isActive        Boolean  @default(true)
+  createdBy       String?  @db.ObjectId
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  @@map("warehouse_routes")
+}
+
+// ── Shelf + line inside a location. Deletable only while nothing is stored on it.
+model WarehouseBin {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  locationId  String   @db.ObjectId
+  shelf       String   // "A"
+  line        String   // "3"
+  code        String   // "A-3"
+  note        String?
+  createdAt   DateTime @default(now())
+
+  @@unique([locationId, shelf, line])
+  @@index([locationId])
+  @@map("warehouse_bins")
+}
+
+// ── Who the warehouse delivers to (supermarket, restaurant, other customers) ──
+model WarehouseOutlet {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  name      String   @unique
+  type      String   @default("SUPERMARKET") // SUPERMARKET | RESTAURANT | OTHER
+  contact   String?
+  phone     String?
+  email     String?
+  address   String?
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@map("warehouse_outlets")
+}
+
+// ── Pricing: admin-only profit rules, and price proposals made from a PO ─────
+model PricingRule {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  name       String   @unique
+  // MARKUP_PERCENT (profit as % of cost) | MARGIN_PERCENT (profit as % of the selling price) | FIXED_AMOUNT (₦ added per piece)
+  method     String   @default("MARKUP_PERCENT")
+  value      Float
+  roundTo    Float    @default(10)
+  categoryId String?  @db.ObjectId   // suggested automatically for products in this category
+  channel    String   @default("SUPERMARKET") // the outlet's type: SUPERMARKET | RESTAURANT | OTHER
+  // The outlet this rule is for (picked from Outlets & Customers). Rules made before outlets
+  // existed have none and apply to everything of their channel type.
+  outletId   String?  @db.ObjectId
+  outletName String?
+  isDefault  Boolean  @default(false)
+  isActive   Boolean  @default(true)
+  note       String?
+  createdBy  String?  @db.ObjectId
+  createdAt  DateTime @default(now())
+  updatedAt  DateTime @updatedAt
+
+  @@map("pricing_rules")
+}
+
+type PriceLine {
+  productId     String  @db.ObjectId
+  sku           String
+  name          String
+  landedCostNgn Float   // landed cost per piece
+  ruleId        String?
+  ruleName      String
+  method        String
+  value         Float
+  roundTo       Float
+  price         Float   // proposed selling price per piece
+  marginPct     Float   // profit as % of the selling price
+  currentPrice  Float?  // price in the store right now, for the before/after view
+}
+
+model PriceProposal {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  number        String   @unique
+  poId          String   @db.ObjectId
+  poNumber      String
+  // SUPERMARKET (also written to the store's price) or "<TYPE>:<outletId>" for any other outlet.
+  channel       String   @default("SUPERMARKET")
+  outletId      String?  @db.ObjectId
+  outletName    String?
+  // DRAFT | PENDING_APPROVAL | APPLIED | REJECTED | CANCELLED
+  status        String   @default("DRAFT")
+  lines         PriceLine[]
+  note          String?
+  createdBy     String   @db.ObjectId
+  createdByName String
+  approvedBy    String?  @db.ObjectId
+  approvedByName String?
+  appliedAt     DateTime?
+  rejectNote    String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  @@index([poId])
+  @@index([status, createdAt])
+  @@map("price_proposals")
+}
+
+// Prices the warehouse has pushed per sales channel. SUPERMARKET also lands in
+// Product.price/costPrice; RESTAURANT is stored here for the future restaurant app.
+model WarehouseProductPrice {
+  id         String   @id @default(auto()) @map("_id") @db.ObjectId
+  productId  String   @db.ObjectId
+  channel    String
+  price      Float
+  costNgn    Float
+  proposalId String?  @db.ObjectId
+  poNumber   String?
+  updatedAt  DateTime @updatedAt
+
+  @@unique([productId, channel])
+  @@map("warehouse_product_prices")
+}
+
+// A spreadsheet import (opening stock or product catalogue). The parsed rows are
+// kept here while it waits for an admin; nothing touches stock until approved.
+model WarehouseImport {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  number       String   @unique
+  kind         String   // STOCK | PRODUCTS
+  sourceType   String   // FIRST_IMPORT | ADDITIONAL | CATALOG_SYNC
+  template     String   // WAREHOUSE_STOCK | PRODUCTS_SHEET
+  fileName     String
+  status       String   @default("PREVIEW") // PREVIEW | PENDING_APPROVAL | APPLIED | REJECTED
+  reason       String?
+  locationId   String?  @db.ObjectId
+  locationName String?
+  binId        String?  @db.ObjectId
+  options      Json?
+  rows         Json
+  summary      Json?
+  createdBy    String   @db.ObjectId
+  createdByName String
+  appliedAt    DateTime?
+  createdAt    DateTime @default(now())
+
+  @@index([status, createdAt])
+  @@map("warehouse_imports")
+}
+
+// One physical delivery against a PO. grnNo is unique; deliveryRef (the supplier's waybill/delivery note)
+// may not be reused on the same PO, so the same delivery cannot be booked twice. Several GRNs per PO
+// (partial deliveries) are normal.
+model WarehouseGrn {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  grnNo         String   @unique
+  poId          String   @db.ObjectId
+  poNumber      String
+  locationId    String   @db.ObjectId
+  locationName  String
+  deliveryRef   String?
+  requestKey    String?   // sent by the form so a double-click or retry returns the same delivery note
+  // PENDING (recorded, awaiting verification/approval) | VERIFIED | RECEIVED (stock booked) | REJECTED | CANCELLED
+  status        String   @default("PENDING")
+  lines         Json     // [{ itemIndex, pieces, batchNo, expiryDate, binId }]  — the quantities that will be booked
+  recordedLines Json?    // what the store person first recorded, kept when a manager corrects the count
+  discrepancyPieces Float @default(0)
+  attachmentIds String[]
+  approvalId    String?  @db.ObjectId
+  createdBy     String   @db.ObjectId
+  createdByName String
+  verifiedBy    String?  @db.ObjectId
+  verifiedByName String?
+  verifiedAt    DateTime?
+  receivedAt    DateTime?
+  createdAt     DateTime @default(now())
+
+  @@index([poId, status])
+  @@map("warehouse_grns")
+}
+
+// A physical count of a location (optionally narrowed to shelves / products). The counts never change
+// stock by themselves: variances become adjustment movements only after the owner approves them.
+model WarehouseStocktake {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  number        String   @unique
+  // COUNTING | SUBMITTED | PENDING_APPROVAL | COMPLETED | CANCELLED
+  status        String   @default("COUNTING")
+  locationId    String   @db.ObjectId
+  locationName  String
+  binIds        String[] @db.ObjectId
+  productIds    String[] @db.ObjectId
+  blind         Boolean  @default(true)
+  assignedTo    String[] @db.ObjectId
+  assignedToNames String[]
+  note          String?
+  createdBy     String   @db.ObjectId
+  createdByName String
+  startedAt     DateTime @default(now())
+  submittedAt   DateTime?
+  submittedByName String?
+  reviewedByName String?
+  approvalId    String?  @db.ObjectId
+  completedAt   DateTime?
+  summary       Json?
+  createdAt     DateTime @default(now())
+
+  @@index([status, locationId])
+  @@map("warehouse_stocktakes")
+}
+
+model WarehouseStocktakeLine {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  stocktakeId   String   @db.ObjectId
+  batchId       String?  @db.ObjectId   // null for stock found that the system does not know
+  productId     String   @db.ObjectId
+  sku           String
+  productName   String
+  batchNo       String?
+  locationId    String   @db.ObjectId
+  binId         String?  @db.ObjectId
+  shelf         String?
+  line          String?
+  expectedQty   Float    // system quantity when counting began — never overwritten
+  countedQty    Float?
+  countedBy     String?  @db.ObjectId
+  countedByName String?
+  countedAt     DateTime?
+  unexpected    Boolean  @default(false)
+  explanation   String?
+  photoIds      String[]
+  // NONE | PENDING (in an approval) | APPLIED | SKIPPED
+  adjustment    String   @default("NONE")
+  adjustedBy    Float?   // the change applied to the batch
+  movementId    String?  @db.ObjectId
+
+  @@index([stocktakeId])
+  @@index([batchId])
+  @@map("warehouse_stocktake_lines")
+}
+
+// ── A copy of every set-up record taken just before it is deleted, so it can be restored. ──
+// kind: unit | location | supplier | surcharge-rule | route | outlet | pricing-rule | rate | bin
+model WarehouseSnapshot {
+  id             String    @id @default(auto()) @map("_id") @db.ObjectId
+  kind           String
+  recordId       String    // the id the record had (kept when it is restored)
+  label          String    // "Crate (CRT)"
+  data           Json      // the whole record as it was
+  reason         String?
+  deletedBy      String    @db.ObjectId   // who asked (or did it directly)
+  deletedByName  String
+  approvedBy     String?   @db.ObjectId   // set when someone else approved the request
+  approvedByName String?
+  deletedAt      DateTime  @default(now())
+  restoredAt     DateTime?
+  restoredByName String?
+
+  @@index([kind, deletedAt])
+  @@index([deletedAt])
+  @@map("warehouse_snapshots")
+}
+
+// ── What people did in the warehouse app: one line per change, approval, export or refused attempt. ──
+model WarehouseActivity {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  userId    String?  @db.ObjectId
+  userName  String
+  userRole  String?
+  action    String   // CREATE | UPDATE | DEACTIVATE | DELETE | RESTORE | SUBMIT | RECEIVE | CANCEL | APPROVE | REJECT | EXPORT | LOGIN | LOGOUT | DENIED …
+  entity    String   // purchase-orders | suppliers | stock … (first part of the URL)
+  entityId  String?
+  label     String?  // "PO-20261202-AB12"
+  summary   String
+  via       String   @default("app") // app | email-link | system
+  ip        String?
+  createdAt DateTime @default(now())
+
+  @@index([createdAt])
+  @@index([userId, createdAt])
+  @@index([entity, createdAt])
+  @@map("warehouse_activity")
+}
+
+
+// ============================================
+// RESTAURANT (littlesicily.nigittriple.com) — shares this backend, users and warehouse catalogue
+// ============================================
+// Public menu = RestaurantCategory + RestaurantItem. Floor = RestaurantTable. Each "send to kitchen" makes one RestaurantOrder ticket.
+model RestaurantSetting {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  key           String   @unique          // always "main"
+  name          String   @default("Little Sicily")
+  tagline       String?
+  logo          String?
+  background    String?                   // food image behind the dark layer
+  soundEnabled  Boolean  @default(true)   // kitchen "new order" sound (admin switch)
+  tiktokUrl     String?
+  instagramUrl  String?
+  facebookUrl   String?
+  googleReviewUrl String?
+  websiteUrl    String?
+  allergensUrl  String?
+  privacyUrl    String?
+  currencySymbol String  @default("₦")
+  // ── controls (all optional; the code applies the stated default when empty) ──
+  consumeAt     String?   // order status at which recipe ingredients are deducted: ATTENDING (default) | READY
+  significantLossValue Float? // a loss worth this much (or more) needs a proper explanation (default 20000)
+  evidenceAboveValue Float?   // a loss / adjustment worth this much (or more) needs a photo (default 50000)
+  discountLimitPct Float?     // a manager may discount up to this % of an order; more needs the owner (default 10)
+  materialVariancePct Float?  // a stocktake difference above this % of expected is material (default 5)
+  materialVarianceValue Float? // ... or worth this much (default 10000)
+  warehouseOutletId String? @db.ObjectId // which warehouse customer is THIS restaurant (empty = any restaurant outlet)
+  updatedAt     DateTime @updatedAt
+  @@map("restaurant_settings")
+}
+
+model RestaurantTable {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  name      String
+  zone      String?
+  seats     Int?
+  sortOrder Int      @default(0)
+  isActive  Boolean  @default(true)
+  // Secret in the customer QR code (the staff QR needs none: staff must sign in). Rotating it kills the old printed codes.
+  qrToken   String?
+  createdAt DateTime @default(now())
+  @@index([qrToken])
+  @@map("restaurant_tables")
+}
+
+// Top level (Drinks / Food / Wines) has no parentId; the pills under it (Wines Red…) point at it.
+model RestaurantCategory {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  name      String
+  nameIt    String?
+  parentId  String?  @db.ObjectId
+  sortOrder Int      @default(0)
+  isActive  Boolean  @default(true)
+  createdAt DateTime @default(now())
+  @@index([parentId])
+  @@map("restaurant_categories")
+}
+
+model RestaurantItem {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  name          String
+  nameIt        String?
+  description   String   @default("")
+  descriptionIt String?
+  price         Float
+  categoryId    String   @db.ObjectId
+  image         String?
+  allergens     String[]
+  isAvailable   Boolean  @default(true)
+  sortOrder     Int      @default(0)
+  // Picked from the warehouse suggestions when created (a link only; warehouse stock is not the menu).
+  warehouseProductId String? @db.ObjectId
+  // How selling this dish moves stock: RECIPE_TRACKED (ingredients from its recipe) | DIRECT_STOCK_TRACKED (one stock item,
+  // e.g. a bottle) | NOT_INVENTORY_TRACKED (default, nothing deducted)
+  trackingMode  String?
+  directStockItemId String? @db.ObjectId
+  directQtyPerSale Float?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  @@index([categoryId])
+  @@map("restaurant_items")
+}
+
+// One kitchen ticket. items: [{ itemId, name, qty, price, note? }]
+model RestaurantOrder {
+  id            String   @id @default(auto()) @map("_id") @db.ObjectId
+  number        String   @unique
+  tableId       String   @db.ObjectId
+  tableName     String
+  customerName  String?
+  customerPhone String?
+  note          String?
+  items         Json
+  total         Float
+  status        String   @default("NOT_ATTENDED") // NOT_ATTENDED | ATTENDING | READY | SERVED | CANCELLED
+  source        String   @default("STAFF") // STAFF = taken by a waiter | GUEST = sent by the customer from the table QR code
+  waiterId      String?  @db.ObjectId    // empty for guest orders
+  waiterName    String                   // the waiter's name, or "Guest"
+  statusById    String?  @db.ObjectId
+  statusByName  String?
+  statusAt      DateTime?
+  // ── revenue controls: `total` stays the value of the ticket as sent; money taken off it is recorded beside it ──
+  discountAmount Float?
+  discountType  String?   // DISCOUNT | COMPLIMENTARY
+  discountReason String?
+  discountById  String?   @db.ObjectId
+  discountByName String?
+  refundedAmount Float?
+  cancelReason  String?
+  cancelledAfterPrep Boolean?  // ingredients had already been used when it was cancelled
+  cancelReview  String?   // PENDING | REVIEWED  (a cancellation after preparation waits for the owner)
+  cancelReviewNote String?
+  cancelReviewByName String?
+  consumedAt    DateTime? // ingredients were deducted for this order
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+  @@index([tableId])
+  @@index([status])
+  @@index([createdAt])
+  @@map("restaurant_orders")
+}
+
+model RestaurantStockItem {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  name      String
+  unit      String   @default("pcs")
+  qty       Float    @default(0)
+  lowAt     Float    @default(0)
+  // Optional: where the product was first suggested from. A reference only: no stock is ever shared or synchronised with it.
+  warehouseProductId String? @db.ObjectId
+  // The restaurant's own copy of the product details (a warehouse change never overwrites these).
+  sku       String?
+  barcode   String?
+  category  String?
+  description String?
+  image     String?
+  unitsPerPiece Float?   // packaging: stock units that arrive in ONE piece on a warehouse transfer (default 1)
+  costPerUnit Float?     // average cost per stock unit, learned from receipts
+  isActive  Boolean?     // false = archived: hidden from lists, history kept (items with history are never deleted)
+  archivedAt DateTime?
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+  @@map("restaurant_stock_items")
+}
+
+model RestaurantStockLog {
+  id        String   @id @default(auto()) @map("_id") @db.ObjectId
+  itemId    String   @db.ObjectId
+  itemName  String
+  delta     Float
+  qtyAfter  Float
+  reason    String?
+  userName  String
+  createdAt DateTime @default(now())
+  @@index([itemId])
+  @@map("restaurant_stock_logs")
+}
+
+// ── Restaurant stock ledger and controls ─────────────────────────────────────────────────────────────────────
+// Every change to a stock quantity is one RestaurantStockMovement written in the SAME transaction as the quantity.
+// Rows are never edited or deleted; a mistake is answered by a REVERSAL that points back at it.
+model RestaurantStockMovement {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  movementNo  String   @unique
+  itemId      String   @db.ObjectId
+  itemName    String
+  unit        String
+  // RECEIPT | USAGE | WASTAGE | SPOILAGE | EXPIRY | DAMAGE | STAFF_MEAL | CUSTOMER_RETURN | STOCKTAKE_VARIANCE | ADJUSTMENT | REVERSAL
+  type        String
+  lossCategory String?  // SPOILAGE | EXPIRED | PREPARATION_WASTE | DAMAGED | STAFF_MEAL | CUSTOMER_RETURN | SUSPECTED_THEFT | UNEXPLAINED_VARIANCE
+  qtyBefore   Float
+  qty         Float    // signed: negative = stock left
+  qtyAfter    Float
+  reason      String?
+  unitCost    Float?
+  value       Float?   // |qty| x unitCost when the cost is known
+  userId      String   @db.ObjectId
+  userName    String
+  userRole    String?
+  refType     String?  // ORDER | TRANSFER | STOCKTAKE | ADJUSTMENT | MOVEMENT
+  refId       String?
+  refNo       String?
+  requestedBy String?  @db.ObjectId
+  requestedByName String?
+  approvedBy  String?  @db.ObjectId
+  approvedByName String?
+  approvalId  String?  @db.ObjectId
+  evidenceUrls String[]
+  flagged     Boolean?   // looks unusual: the owner should look (never a verdict)
+  flagNote    String?
+  shortfall   Float?     // an order needed more than was recorded; the stock was floored at 0 and this is the gap
+  idempotencyKey String?
+  reversalOf  String?  @db.ObjectId
+  createdAt   DateTime @default(now())
+
+  @@index([itemId, createdAt])
+  @@index([type, createdAt])
+  @@index([refType, refId])
+  @@index([idempotencyKey])
+  @@index([userId, createdAt])
+  @@map("restaurant_stock_movements")
+}
+
+// A request to correct stock by hand. Kitchen and managers ask; only the owner decides, and never on their own request.
+model RestaurantAdjustmentRequest {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  number      String   @unique
+  itemId      String   @db.ObjectId
+  itemName    String
+  unit        String
+  delta       Float
+  reason      String
+  evidenceUrls String[]
+  status      String   @default("PENDING") // PENDING | APPROVED | REJECTED | CANCELLED
+  requestedBy String   @db.ObjectId
+  requestedByName String
+  requestedByRole String
+  reviewedBy  String?  @db.ObjectId
+  reviewedByName String?
+  reviewedAt  DateTime?
+  reviewNote  String?
+  movementId  String?  @db.ObjectId
+  createdAt   DateTime @default(now())
+  @@index([status, createdAt])
+  @@map("restaurant_adjustment_requests")
+}
+
+// A delivery the restaurant counted in. lines: [{ lineIndex, productId?, name, unit, dispatched, good, damaged, wrong, short, excess, stockItemId, stockQty, reason, evidenceUrls }]
+model RestaurantReceipt {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  receiptNo   String   @unique
+  transferId  String   @db.ObjectId   // the warehouse invoice
+  transferRef String                   // its number, shown everywhere
+  lines       Json
+  isFinal     Boolean  @default(false) // "nothing more is coming": what is still missing becomes a shortage
+  note        String?
+  receivedBy  String   @db.ObjectId
+  receivedByName String
+  idempotencyKey String?
+  receivedAt  DateTime @default(now())
+  @@index([transferId])
+  @@index([idempotencyKey])
+  @@map("restaurant_receipts")
+}
+
+model RestaurantDiscrepancy {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  receiptId   String   @db.ObjectId
+  transferId  String   @db.ObjectId
+  transferRef String
+  lineIndex   Int
+  itemName    String
+  type        String   // SHORTAGE | EXCESS | DAMAGED | WRONG_PRODUCT
+  qty         Float
+  unit        String?
+  value       Float?
+  reason      String
+  evidenceUrls String[]
+  status      String   @default("OPEN") // OPEN | RESOLVED
+  resolution  String?  // ACCEPTED | CREDIT_DUE | RESEND | WRITTEN_OFF | RETURNED
+  resolutionNote String?
+  resolvedBy  String?  @db.ObjectId
+  resolvedByName String?
+  resolvedAt  DateTime?
+  reportedBy  String   @db.ObjectId
+  reportedByName String
+  createdAt   DateTime @default(now())
+  @@index([status, createdAt])
+  @@index([transferId])
+  @@map("restaurant_discrepancies")
+}
+
+// A recipe is versioned: a change is a NEW row, the old ones stay so every past order can show the recipe it used.
+// lines: [{ stockItemId, stockItemName, qty, unit, wastagePct }]
+model RestaurantRecipe {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  itemId      String   @db.ObjectId
+  itemName    String
+  version     Int
+  effectiveFrom DateTime @default(now())
+  lines       Json
+  yieldNote   String?
+  note        String?
+  createdBy   String   @db.ObjectId
+  createdByName String
+  createdAt   DateTime @default(now())
+  @@index([itemId, effectiveFrom])
+  @@map("restaurant_recipes")
+}
+
+// What one order took out of stock. orderId is unique: an order can only ever be deducted once.
+model RestaurantConsumption {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  orderId     String   @unique @db.ObjectId
+  orderNumber String
+  lines       Json     // [{ itemId, itemName, qty, mode, recipeId?, recipeVersion?, stockItemId, stockItemName, qtyUsed, unit, movementId?, shortfall? }]
+  skipped     Json?    // dishes that are tracked but had no recipe
+  createdAt   DateTime @default(now())
+  @@map("restaurant_consumptions")
+}
+
+// The history of an order: every status change, discount, refund and review. Append-only.
+model RestaurantOrderEvent {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  orderId     String   @db.ObjectId
+  orderNumber String
+  kind        String   // STATUS | DISCOUNT | REFUND | CANCEL_REVIEW | CONSUMPTION
+  fromStatus  String?
+  toStatus    String?
+  amount      Float?
+  reason      String?
+  byId        String?  @db.ObjectId
+  byName      String
+  byRole      String?
+  createdAt   DateTime @default(now())
+  @@index([orderId, createdAt])
+  @@index([kind, createdAt])
+  @@map("restaurant_order_events")
+}
+
+model RestaurantRefund {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  number      String   @unique
+  orderId     String   @db.ObjectId
+  orderNumber String
+  amount      Float
+  reason      String
+  status      String   @default("PENDING") // PENDING | APPROVED | REJECTED
+  requestedBy String   @db.ObjectId
+  requestedByName String
+  reviewedBy  String?  @db.ObjectId
+  reviewedByName String?
+  reviewedAt  DateTime?
+  reviewNote  String?
+  createdAt   DateTime @default(now())
+  @@index([orderId])
+  @@index([status, createdAt])
+  @@map("restaurant_refunds")
+}
+
+// A counting session. lines: [{ stockItemId, name, unit, expected (when the session began), breakdown, countedQty?, systemAtCount?, variance?,
+// explanation?, countedBy?, countedAt?, countLog: [{ qty, by, at }], movementId? }]. Once APPROVED it never changes again.
+model RestaurantStocktake {
+  id          String   @id @default(auto()) @map("_id") @db.ObjectId
+  number      String   @unique
+  title       String
+  status      String   @default("OPEN") // OPEN | SUBMITTED | APPROVED | CANCELLED
+  blind       Boolean  @default(false)
+  assignedTo  Json     // [{ id, name }]
+  lines       Json
+  createdBy   String   @db.ObjectId
+  createdByName String
+  submittedAt DateTime?
+  approvedBy  String?  @db.ObjectId
+  approvedByName String?
+  approvedAt  DateTime?
+  approvalNote String?
+  createdAt   DateTime @default(now())
+  @@index([status, createdAt])
+  @@map("restaurant_stocktakes")
+}
+
+// Outgoing email: one switch for every app. Resend is the default provider.
+model EmailSetting {
+  id           String   @id @default(auto()) @map("_id") @db.ObjectId
+  key          String   @unique          // always "main"
+  provider     String   @default("RESEND") // RESEND | SMTP
+  fromName     String?
+  fromEmail    String?
+  resendApiKey String?                   // never sent back to a client (only "set / not set")
+  updatedAt    DateTime @updatedAt
+  @@map("email_settings")
 }

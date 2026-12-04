@@ -529,6 +529,7 @@ export const createProduct = async (
       scalePresets,
       scaleWareCode,
       variations,
+      warehouseProductId,
     } = req.body;
 
     // SALES / ACCOUNTANT can never write stock, and SALES may not create
@@ -588,9 +589,18 @@ export const createProduct = async (
       }
     }
 
+    // Optional: created from a warehouse suggestion. Only a link back to it; nothing else is shared.
+    let linkedWarehouseId: string | undefined;
+    if (warehouseProductId) {
+      const w = /^[a-f0-9]{24}$/i.test(String(warehouseProductId)) ? await prisma.warehouseProduct.findUnique({ where: { id: String(warehouseProductId) }, select: { id: true } }) : null;
+      if (!w) return next(new AppError("That warehouse product no longer exists", 400));
+      linkedWarehouseId = w.id;
+    }
+
     // Create product with all fields including SEO
     const product = await prisma.product.create({
       data: {
+        warehouseProductId: linkedWarehouseId,
         name,
         slug,
         description: description || "",

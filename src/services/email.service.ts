@@ -1,4 +1,6 @@
 import nodemailer from "nodemailer";
+import prisma from "../config/database";
+import { resolveEmailCfg, sendViaResend, type EmailCfg } from "../lib/emailProvider";
 import { createApprovalLinks } from "./approvalLinkIssue.service";
 import type { ApprovalRequestType } from "../lib/approvalLinkToken";
 
@@ -70,17 +72,28 @@ const approvalLinkBlock = (url?: string): string =>
         <p class="note" style="text-align:center;margin:0 0 20px;">This personal link works once and does not expire. Please don't forward this email — anyone with the link can decide this request.</p>`
     : "";
 
+let cfgCache: { at: number; cfg: EmailCfg } | null = null;
+/** Called by the email-settings endpoints after a save so the change applies at once. */
+export const resetEmailConfigCache = () => { cfgCache = null; };
+async function emailCfg(): Promise<EmailCfg> {
+  if (cfgCache && Date.now() - cfgCache.at < 60_000) return cfgCache.cfg;
+  let row: any = null;
+  try { row = await prisma.emailSetting.findUnique({ where: { key: "main" } }); } catch { /* DB hiccup: fall back to env */ }
+  const cfg = resolveEmailCfg(row); cfgCache = { at: Date.now(), cfg }; return cfg;
+}
+
 export async function sendEmail(data: EmailData): Promise<void> {
   try {
-    const transporter = createTransporter();
-    await transporter.sendMail({
-      from: `${process.env.EMAIL_FROM_NAME || "Nigittriple Industry"} <${process.env.EMAIL_FROM}>`,
-      to: data.to,
-      subject: data.subject,
-      html: data.html,
-      text: data.text,
-    });
-    console.log(`✉️  Email sent to ${data.to}: ${data.subject}`);
+    const cfg = await emailCfg();
+    if (cfg.provider === "RESEND") await sendViaResend(cfg, data);
+    else {
+      const transporter = createTransporter();
+      await transporter.sendMail({
+        from: `${cfg.fromName} <${cfg.fromEmail}>`,
+        to: data.to, subject: data.subject, html: data.html, text: data.text,
+      });
+    }
+    console.log(`✉️  Email sent (${cfg.provider}) to ${data.to}: ${data.subject}`);
   } catch (error) {
     console.error("Email sending error:", error);
     throw new Error("Failed to send email");
@@ -633,6 +646,48 @@ export async function sendAdminStockNotificationEmail(
         subject,
         html: buildHtml(links.get(adminEmail.trim().toLowerCase())),
         text: `Stock change by ${params.requestedBy} (${params.requestedByRole}): ${params.productName} (${params.productSku}) — ${params.currentQty} → ${params.requestedQty} (${diffLabel}). Status: ${params.autoApproved ? "AUTO-APPROVED" : "PENDING APPROVAL"}. Reason: ${params.reason || "N/A"}`,
+      }),
+    ),
+  );
+}
+
+// ── Warehouse approval request (PO, receipt, transfer, adjustment, store invoice) ──
+export async function sendWarehouseApprovalEmail(
+  adminEmails: string[],
+  params: { approvalId: string; action: string; summary: string; requestedBy: string; requestedByRole: string; details?: { title: string; facts: [string, string][]; lines?: Record<string, any>[] } },
+): Promise<void> {
+  if (!adminEmails || adminEmails.length === 0) return;
+  const reviewUrl = `${process.env.WAREHOUSE_URL || process.env.ADMIN_URL || process.env.CLIENT_URL}/approvals`;
+  const links = await personalApprovalLinks("WAREHOUSE", params.approvalId, adminEmails);
+  const esc = (s: string) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
+  const d = params.details;
+  const detailHtml = d ? `
+        <table style="width:100%;border-collapse:collapse;margin:8px 0 16px;font-size:14px;">${d.facts.map(([k, v]) => `<tr><td style="padding:4px 8px;color:#6b7280;width:38%;">${esc(k)}</td><td style="padding:4px 8px;"><strong>${esc(v)}</strong></td></tr>`).join("")}</table>
+        ${d.lines?.length ? `<table style="width:100%;border-collapse:collapse;font-size:13px;"><tr>${Object.keys(d.lines[0]).map((h) => `<th style="text-align:left;border-bottom:1px solid #e5e7eb;padding:4px 6px;">${esc(h)}</th>`).join("")}</tr>${d.lines.slice(0, 30).map((l) => `<tr>${Object.values(l).map((v) => `<td style="padding:4px 6px;border-bottom:1px solid #f3f4f6;">${esc(v as any)}</td>`).join("")}</tr>`).join("")}</table>${d.lines.length > 30 ? `<p class="note">…and ${d.lines.length - 30} more lines in the full request.</p>` : ""}` : ""}` : "";
+  const buildHtml = (approvalUrl?: string) => `
+    <!DOCTYPE html><html><head><meta charset="utf-8"><style>${baseStyles}</style></head>
+    <body><div class="wrapper"><div class="container">
+      <div class="header"><h1>🏭 Warehouse Approval Needed</h1></div>
+      <div class="content">
+        <p><strong>${esc(params.requestedBy)}</strong> (${esc(params.requestedByRole)}) is waiting for your approval:</p>
+        <div style="background:#f0fdf4;border:1px solid #86efac;border-radius:8px;padding:16px;margin:16px 0;">
+          <p style="margin:0 0 6px;"><strong>${esc(params.action.replace(/_/g, " "))}</strong></p>
+          <p style="margin:0;">${esc(params.summary)}</p>
+        </div>
+        ${detailHtml}
+        ${approvalLinkBlock(approvalUrl)}
+        <p style="text-align:center;margin:28px 0;"><a href="${reviewUrl}" class="button">Review in Warehouse</a></p>
+        <p class="note">This is an automated notification. Do not reply to this email.</p>
+      </div>
+      <div class="footer"><p>© ${new Date().getFullYear()} Nigittriple Industry. All rights reserved.</p></div>
+    </div></div></body></html>`;
+  await Promise.allSettled(
+    adminEmails.map((to) =>
+      sendEmail({
+        to,
+        subject: `Warehouse approval: ${params.summary}`.slice(0, 140),
+        html: buildHtml(links.get(to.trim().toLowerCase())),
+        text: `${params.requestedBy} (${params.requestedByRole}) requests: ${params.action} — ${params.summary}`,
       }),
     ),
   );

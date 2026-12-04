@@ -1,3 +1,4 @@
+import { sanitizeAppAccess } from "../lib/appAccess";
 import { Request, Response, NextFunction } from "express";
 import bcrypt from "bcryptjs";
 import prisma from "../config/database";
@@ -62,6 +63,7 @@ export const getUsers = async (
           email: true,
           phone: true,
           role: true,
+          appAccess: true,
           image: true,
           emailVerified: true,
           customerSegment: true,
@@ -112,6 +114,7 @@ export const getUser = async (
         email: true,
         phone: true,
         role: true,
+        appAccess: true,
         image: true,
         emailVerified: true,
         customerSegment: true,
@@ -156,8 +159,11 @@ export const createUser = async (
   next: NextFunction,
 ) => {
   try {
-    const { name, email, phone, password, role } = req.body;
+    const { name, email, phone, password, role, appAccess } = req.body;
     const assignedRole = role || "STAFF";
+    // Only an ADMIN decides which apps someone may enter.
+    const apps = req.user?.role === "ADMIN" ? sanitizeAppAccess(appAccess) : [];
+    if (assignedRole === "WAREHOUSE" && !apps.includes("WAREHOUSE")) apps.push("WAREHOUSE");
 
     // A brand-new account has no prior role, so this only checks the
     // requested role against the actor's own rank — same rule as
@@ -185,6 +191,7 @@ export const createUser = async (
         phone,
         password: hashed,
         role: assignedRole,
+        appAccess: apps as any,
         emailVerified: true,
       },
       select: {
@@ -193,6 +200,7 @@ export const createUser = async (
         email: true,
         phone: true,
         role: true,
+        appAccess: true,
         createdAt: true,
       },
     });
@@ -247,8 +255,12 @@ export const updateUser = async (
       throw new AppError("Not authorized", 403);
     }
 
-    const { name, phone, image, role, customerSegment } = req.body;
+    const { name, phone, image, role, customerSegment, appAccess } = req.body;
     const updates: any = {};
+    // App access is admin-only (security-sensitive); silently ignored otherwise.
+    if (appAccess !== undefined && actorRole === "ADMIN") {
+      updates.appAccess = sanitizeAppAccess(appAccess);
+    }
     if (name) updates.name = name;
     if (phone) updates.phone = phone;
     if (image) updates.image = image;
@@ -293,6 +305,7 @@ export const updateUser = async (
         phone: true,
         role: true,
         image: true,
+        appAccess: true,
         customerSegment: true,
       },
     });

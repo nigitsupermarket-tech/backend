@@ -11,6 +11,7 @@ import type {
 } from "../lib/approvalLinkToken";
 import { approveStockCore, rejectStockCore } from "../controllers/stockApproval.controller";
 import { approveVoidCore, rejectVoidCore } from "../controllers/pos.controller";
+import { approveWarehouseCore, rejectWarehouseCore } from "./warehouse.service";
 import {
   approveProductDeleteCore,
   rejectProductDeleteCore,
@@ -30,6 +31,9 @@ export const runDecisionViaCores: Runner = async (type, id, decision, actor, not
       return;
     case "PRODUCT_DELETE":
       await (approve ? approveProductDeleteCore : rejectProductDeleteCore)(id, actor, note, "email-link");
+      return;
+    case "WAREHOUSE":
+      await (approve ? approveWarehouseCore : rejectWarehouseCore)(id, actor, note, "email-link");
       return;
   }
 };
@@ -106,6 +110,17 @@ export function buildApprovalDeps(
           requestedAt: r.createdAt,
           reason: r.reason,
           summary: { posOrderNumber: r.posOrderNumber, orderTotal: r.orderTotal },
+        };
+      }
+      if (type === "WAREHOUSE") {
+        const r = await db.warehouseApproval.findUnique({ where: { id } });
+        return r && {
+          status: r.status,
+          requestedBy: r.requestedByName,
+          requestedByRole: r.requestedByRole,
+          requestedAt: r.createdAt,
+          reason: null,
+          summary: { action: r.action, description: r.summary, reference: (r as any).reference ?? null, details: (r as any).details ?? null, evidenceCount: ((r as any).evidenceIds ?? []).length, verifiedByName: (r as any).verifiedByName ?? null, verifyNote: (r as any).verifyNote ?? null, failureReason: (r as any).failureReason ?? null },
         };
       }
       const r = await db.productDeleteApprovalRequest.findUnique({ where: { id } });

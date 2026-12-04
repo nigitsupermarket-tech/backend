@@ -19,7 +19,7 @@
 //    LinkInvalidError, so the public endpoint reveals nothing to a prober.
 import crypto from "crypto";
 
-export type ApprovalRequestType = "STOCK" | "VOID" | "PRODUCT_DELETE";
+export type ApprovalRequestType = "STOCK" | "VOID" | "PRODUCT_DELETE" | "WAREHOUSE";
 export type Decision = "APPROVE" | "REJECT";
 
 export class LinkInvalidError extends Error {
@@ -98,7 +98,7 @@ async function resolveValidLink(token: string, deps: ApprovalDeps) {
   if (!link || link.usedAt) throw new LinkInvalidError();
 
   const request = await deps.loadRequest(link.requestType, link.requestId);
-  if (!request || request.status !== "PENDING") throw new LinkInvalidError();
+  if (!request || !["PENDING", "FAILED"].includes(request.status)) throw new LinkInvalidError();
 
   const admin = await deps.getActiveAdmin(link.adminUserId);
   if (!admin) throw new LinkInvalidError();

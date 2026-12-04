@@ -8,6 +8,8 @@ const stub = (id: string, exports: any) => {
   require.cache[p] = { id: p, filename: p, loaded: true, children: [], paths: [], path: path.dirname(p), exports } as any;
 };
 
+// no Resend key and SMTP configured: mail must keep going out through SMTP (the fallback)
+process.env.SMTP_HOST = "smtp.test"; process.env.EMAIL_FROM = "shop@x.com"; delete process.env.RESEND_API_KEY;
 // capture outgoing mail
 const sent: Array<{ to: string; subject: string; html: string; text?: string }> = [];
 stub("nodemailer", { __esModule: true, default: { createTransport: () => ({ sendMail: async (m: any) => { sent.push(m); } }) } });

@@ -16,6 +16,9 @@ export const ROLE_RANK: Record<string, number> = {
   STAFF: 2,
   ACCOUNTANT: 3,
   SALES: 3,
+  WAREHOUSE: 3,
+  WAITER: 3,
+  KITCHEN: 3,
   CUSTOMER: 4,
 };
 

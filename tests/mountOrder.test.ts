@@ -13,7 +13,7 @@ const idx = (s: string) => {
   return i;
 };
 const contact = idx("app.use(API_PREFIX, contactRoutes)");
-for (const p of ["/product-requests", "/approval-links"]) {
+for (const p of ["/product-requests", "/approval-links", "/warehouse"]) {
   assert.ok(idx("`${API_PREFIX}" + p + "`") < contact, `${p} must be mounted before contactRoutes`);
 }
 console.log("mountOrder: all tests passed");
