@@ -26,6 +26,7 @@ r.get("/me", c.me);
 r.get("/settings", c.getSettings);
 r.put("/settings", needR("canManageSettings"), c.putSettings);
 r.post("/images", needR("canEditMenu"), imageUpload.single("file"), c.uploadImage);
+r.post("/stock/image", needR("canEditStock"), imageUpload.single("file"), c.uploadImage); // a photo for a stock item (before /stock/:id)
 
 // floor
 r.get("/tables", c.listTables);
@@ -107,6 +108,7 @@ r.get("/refunds", anyOf("canRequestRefund", "canApproveRefund"), x.listRefunds);
 r.post("/refunds/:id/approve", needR("canApproveRefund"), x.approveRefund);
 r.post("/refunds/:id/reject", needR("canApproveRefund"), x.rejectRefund);
 
+r.get("/notifications", x.notifications); // the bell: each role sees only what is for it
 r.get("/dashboard", x.dashboard); // every role gets its own cut of the numbers; the server decides what is in it
 r.get("/outlets", needR("canManageSettings"), x.outlets);
 

@@ -223,6 +223,9 @@ const reset = () => {
   r = await R(U.kit, "GET", "/dashboard"); assert.ok(r.data.operations && r.data.stock && !r.data.sales && !r.data.approvals); assert.ok(!JSON.stringify(r.data).match(/costPerUnit|"value":\s*\d/), "the kitchen sees no money");
   r = await R(U.acc, "GET", "/dashboard"); assert.ok(r.data.sales && r.data.stock && r.data.losses && !r.data.approvals, "the accountant sees the numbers but nothing to approve");
   r = await R(U.mgr, "GET", "/dashboard"); assert.ok(r.data.sales && r.data.patterns && r.data.operations && !r.data.approvals);
+  r = await R(U.waiter, "GET", "/notifications"); assert.equal(r.status, 200); assert.equal(r.data.total, 0, "the waiter's bell is empty");
+  r = await R(U.admin, "GET", "/notifications"); assert.equal(r.status, 200); assert.ok(Array.isArray(r.data.items) && typeof r.data.count === "number", "the owner's bell loads");
+  r = await R(U.kit, "GET", "/notifications"); assert.ok(!r.data.items.some((x: any) => x.quick), "the kitchen is never offered an approve button");
   await R(U.kit, "POST", "/stock/adjustment-requests", { itemId: cola.id, delta: 2, reason: "Found a crate" });
   r = await R(U.admin, "GET", "/dashboard"); assert.ok(r.data.approvals && r.data.sales && r.data.patterns); assert.equal(r.data.approvals.adjustments, 1, "the owner sees what is waiting for a decision"); assert.equal(r.data.approvals.refunds, 0);
   assert.equal((await R(null, "GET", "/dashboard")).status, 401);

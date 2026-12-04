@@ -116,3 +116,13 @@ const wr2 = wastageReport([loss(1, "SPOILAGE", "SPOILAGE", 2), loss(2, "DAMAGE",
 assert.deepEqual([wr2.totals.value, wr2.totals.entries, wr2.byProduct[0].value], [null, 1, null], "a limited view has no money and only the person's own entries");
 void consumptionPatterns;
 console.log("inventoryLibs: all tests passed");
+
+// ── stock card summary
+{
+  const { stockSummary } = require("../src/lib/restaurantReports");
+  const r = stockSummary([{ id: "1", name: "A", qty: 0, unit: "bottle", lowAt: 2 }, { id: "2", name: "B", qty: 1, unit: "bottle", lowAt: 4, image: "x" }, { id: "3", name: "C", qty: 2, unit: "bottle", lowAt: 4 }, { id: "4", name: "D", qty: 9, unit: "kg", lowAt: 3 }, { id: "5", name: "E", qty: 5, unit: "kg", lowAt: 0 }]);
+  assert.equal(r.items, 5); assert.equal(r.outCount, 1); assert.equal(r.lowCount, 2); assert.equal(r.ok, 2);
+  assert.deepEqual(r.low.map((x: any) => x.name), ["B", "C"]);   // worst (lowest share of the threshold) first
+  assert.equal(r.out[0].name, "A"); assert.equal(r.low[0].image, "x");
+  console.log("  stock summary ok");
+}

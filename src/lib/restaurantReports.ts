@@ -91,6 +91,15 @@ export function expectedVsActual(stocktakes: { number: string; title: string; st
   return { rows, totals: { lines: rows.length, withDifference: rows.filter((r) => r.variance).length, shortValue: r2(rows.filter((r) => r.variance < 0).reduce((a, r) => a + (r.value ?? 0), 0)), overValue: r2(rows.filter((r) => r.variance > 0).reduce((a, r) => a + (r.value ?? 0), 0)) } };
 }
 
+
+/** The stock card: how many items are fine, running low or out, with the worst ones listed (with their photo). */
+export function stockSummary(rows: any[]) {
+  const pick = (s: any) => ({ id: s.id, name: s.name, qty: s.qty, unit: s.unit, lowAt: s.lowAt ?? 0, image: s.image ?? null });
+  const out = rows.filter((s) => s.qty <= 0).map(pick);
+  const low = rows.filter((s) => s.qty > 0 && s.lowAt > 0 && s.qty <= s.lowAt).map(pick).sort((a, b) => a.qty / a.lowAt - b.qty / b.lowAt);
+  return { items: rows.length, ok: rows.length - out.length - low.length, outCount: out.length, lowCount: low.length, out: out.slice(0, 10), low: low.slice(0, 10) };
+}
+
 // ── the role-based dashboard ────────────────────────────────────────────────
 export interface DashInput {
   now: Date; days: number; tzOffsetMin?: number;
@@ -150,7 +159,7 @@ export function dashboardFor(role: string, userId: string, d: DashInput) {
     const myMoves = d.moves.filter((m) => m.userId === userId);
     const today = day(d.now);
     add("operations", { queue: d.orders.filter((o) => ["NOT_ATTENDED", "ATTENDING"].includes(o.status)).length, ready: d.orders.filter((o) => o.status === "READY").length, averagePrepMinutes: prep.averageMinutes, myAveragePrepMinutes: prep.avg(prep.byUser.get(userId) ?? []) });
-    add("stock", { items: stockRows.length, low: stockRows.filter((s) => s.lowAt > 0 && s.qty <= s.lowAt).map((s) => ({ id: s.id, name: s.name, qty: s.qty, unit: s.unit, lowAt: s.lowAt })), out: stockRows.filter((s) => s.qty <= 0).map((s) => s.name) });
+    add("stock", stockSummary(stockRows));
     add("mine", { usageToday: myMoves.filter((m) => m.type === "USAGE" && day(m.createdAt) === today).length, wastageToday: myMoves.filter((m) => isLoss(m) && day(m.createdAt) === today).length, wastageInPeriod: wastageReport(d.moves, { userId, withMoney: false }).totals.entries, openRequests: d.adjustmentRequests.filter((r) => String(r.requestedBy) === userId && r.status === "PENDING").length });
     add("incoming", { transfers: d.outstanding.length });
     add("assignedStocktakes", d.stocktakes.filter((s) => s.status === "OPEN" && (s.assignedTo ?? []).some((a: any) => String(a.id) === userId)).map((s) => ({ id: s.id, number: s.number, title: s.title })));
@@ -160,7 +169,7 @@ export function dashboardFor(role: string, userId: string, d: DashInput) {
   // ADMIN, MANAGER, ACCOUNTANT
   add("sales", salesBlock(d.orders, menu, d.portionCosts, tz));
   const value = r2(stockRows.reduce((a, s) => a + s.qty * (s.costPerUnit ?? 0), 0));
-  add("stock", { items: stockRows.length, value, uncosted: stockRows.filter((s) => s.costPerUnit == null).length, low: stockRows.filter((s) => s.lowAt > 0 && s.qty <= s.lowAt).map((s) => ({ id: s.id, name: s.name, qty: s.qty, unit: s.unit, lowAt: s.lowAt })), out: stockRows.filter((s) => s.qty <= 0).map((s) => s.name) });
+  add("stock", { ...stockSummary(stockRows), value, uncosted: stockRows.filter((s) => s.costPerUnit == null).length });
   const waste = wastageReport(d.moves);
   const used = d.moves.filter((m) => m.type === "USAGE").reduce((a, m) => a + (m.value ?? 0), 0);
   add("losses", { value: waste.totals.value, entries: waste.totals.entries, flagged: waste.totals.flagged, shareOfUsagePct: used + (waste.totals.value ?? 0) > 0 ? r2(((waste.totals.value ?? 0) / (used + (waste.totals.value ?? 0))) * 100) : 0, byReason: waste.byReason.slice(0, 6), byProduct: waste.byProduct.slice(0, 5), byStaff: role === "ACCOUNTANT" ? [] : waste.byStaff.slice(0, 5) });

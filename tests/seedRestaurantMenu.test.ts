@@ -67,6 +67,7 @@ const O = (o: Partial<SeedOpts> = {}): SeedOpts => ({ dry: false, update: false,
   assert.equal(heineken.categoryId, beerCat.id);
   assert.ok(T.restaurantStockItem.some((s) => s.name === "Gin Gordons" && s.unit === "bottle"), "a spirit has ONE stock row (the bottle)"); assert.ok(!T.restaurantStockItem.some((s) => /\(Shot\)/.test(s.name)));
   assert.ok(!T.restaurantStockItem.some((s) => /pizza|pasta|croissant/i.test(s.name)), "no stock rows for dishes");
+  assert.ok(T.restaurantStockItem.filter((s) => s.image).length > 20 && T.restaurantStockItem.filter((s) => s.image).every((s) => /^https:\/\//.test(s.image)), "stock rows get the item photo when there is one");
   assert.deepEqual(T.restaurantCategory.filter((c) => c.parentId === drinks.id).map((c) => c.sortOrder), Array.from({ length: 12 }, (_, i) => i + 1), "groups keep the menu order");
 
   // ── running again changes nothing; edits are respected ──

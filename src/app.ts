@@ -92,8 +92,6 @@ const allowedOrigins = [
   process.env.CLIENT_URL_4,
   process.env.WAREHOUSE_URL, // warehouse.nigittriple.com (Cloudflare Pages)
   process.env.RESTAURANT_URL, // littlesicily.nigittriple.com (Cloudflare Pages)
-  process.env.WAREHOUSE_URL2, // warehouse.nigittriple.com (Cloudflare Pages)
-  process.env.RESTAURANT_URL2, // littlesicily.nigittriple.com (Cloudflare Pages)
 ]
   .filter(Boolean)
   .map((url) => normalizeOrigin(url) as string);

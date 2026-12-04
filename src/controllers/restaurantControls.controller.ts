@@ -1,6 +1,7 @@
 // backend/src/controllers/restaurantControls.controller.ts
 // Restaurant stock control, transfers (receiving), recipes, stocktakes, order/revenue controls and role-based reports.
 // Every permission is enforced here or in the route's needR(); the screens only hide what the server would refuse anyway.
+import { buildNotifications } from "../lib/restaurantNotifications";
 import { RequestHandler, Response } from "express";
 import prisma from "../config/database";
 import { AppError, NotFoundError } from "../utils/appError";
@@ -273,6 +274,16 @@ export const dashboard = h(async (req, res) => {
   const receipts = inv.length ? ((await prisma.restaurantReceipt.findMany({ where: { transferId: { in: inv.map((i) => i.id) } } })) as any[]) : [];
   const data = dashboardFor(req.rs!.role, req.rs!.id, { now, days, orders: orders as any[], events: events as any[], moves: moves as any[], stock: stockRows as any[], menu: menu as any[], portionCosts: costs, adjustmentRequests: adj as any[], refunds: refunds as any[], discrepancies: disc as any[], stocktakes: st as any[], outstanding: outstandingTransfers(inv, receipts, now) });
   ok(res, { ...data, currencySymbol: set.currencySymbol ?? "₦" });
+});
+
+/** The bell: what needs this person now (see lib/restaurantNotifications). */
+export const notifications = h(async (req, res) => {
+  const [adj, refunds, orders, st, stockRows, inv] = await Promise.all([
+    prisma.restaurantAdjustmentRequest.findMany({ orderBy: { createdAt: "desc" }, take: 150 }), prisma.restaurantRefund.findMany({ where: { status: "PENDING" }, take: 100 }),
+    prisma.restaurantOrder.findMany({ where: { cancelReview: "PENDING" }, take: 100 }), prisma.restaurantStocktake.findMany({ where: { status: { in: ["OPEN", "SUBMITTED"] } }, take: 60 }),
+    prisma.restaurantStockItem.findMany({}), myInvoices(["DISPATCHED", "PARTIALLY_RECEIVED"]),
+  ]);
+  ok(res, buildNotifications(req.rs!.role, req.rs!.id, { now: new Date(), adjustmentRequests: adj as any[], refunds: refunds as any[], orders: orders as any[], stocktakes: st as any[], stock: stockRows as any[], incoming: inv as any[] }));
 });
 
 // ── control settings (owner) ────────────────────────────────────────────────
