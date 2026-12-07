@@ -64,6 +64,8 @@ model User {
   restaurantRefreshToken          String?
   previousRestaurantRefreshToken  String?
   previousRestaurantRefreshExpiresAt DateTime?
+  // Restaurant only: lock a KITCHEN account to one station (BAR | KITCHEN). Empty = may work both. Other apps ignore it.
+  restaurantStation               String?
   createdAt         DateTime  @default(now())
   updatedAt         DateTime  @updatedAt
   lastLogin         DateTime?
@@ -2333,6 +2335,8 @@ model RestaurantCategory {
   parentId  String?  @db.ObjectId
   sortOrder Int      @default(0)
   isActive  Boolean  @default(true)
+  // Where things in this category are prepared: BAR | KITCHEN. Empty = the section above decides, then the name (Drinks/Wines → BAR), else KITCHEN.
+  station   String?
   createdAt DateTime @default(now())
   @@index([parentId])
   @@map("restaurant_categories")
@@ -2357,6 +2361,8 @@ model RestaurantItem {
   trackingMode  String?
   directStockItemId String? @db.ObjectId
   directQtyPerSale Float?
+  // Overrides the category for this one item: BAR | KITCHEN. Empty = follow the category.
+  station       String?
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
   @@index([categoryId])
@@ -2394,11 +2400,19 @@ model RestaurantOrder {
   cancelReviewNote String?
   cancelReviewByName String?
   consumedAt    DateTime? // ingredients were deducted for this order
+  // ── stations: one send = one ticket PER station (food → KITCHEN, drinks → BAR); tickets from the same send share a batchId ──
+  station       String?   // KITCHEN | BAR. Empty = a ticket made before stations existed (treated as KITCHEN, never auto-printed)
+  batchId       String?
+  printedAt     DateTime? // the station screen printed it automatically (claimed once, so two screens never print it twice)
+  printedByName String?
+  printCount    Int?      // how many times it has been printed, automatic + reprints
   createdAt     DateTime @default(now())
   updatedAt     DateTime @updatedAt
   @@index([tableId])
   @@index([status])
   @@index([createdAt])
+  @@index([station, status])
+  @@index([batchId])
   @@map("restaurant_orders")
 }
 
@@ -2586,7 +2600,7 @@ model RestaurantOrderEvent {
   id          String   @id @default(auto()) @map("_id") @db.ObjectId
   orderId     String   @db.ObjectId
   orderNumber String
-  kind        String   // STATUS | DISCOUNT | REFUND | CANCEL_REVIEW | CONSUMPTION
+  kind        String   // STATUS | DISCOUNT | REFUND | CANCEL_REVIEW | CONSUMPTION | REPRINT
   fromStatus  String?
   toStatus    String?
   amount      Float?

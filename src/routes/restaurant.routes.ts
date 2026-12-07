@@ -51,6 +51,8 @@ r.get("/suggestions", needR("canEditMenu"), c.suggestions);
 r.get("/orders", needR("canViewOrders"), c.listOrders);
 r.get("/orders/feed", needR("canKitchen"), c.feed);
 r.post("/orders", needR("canTakeOrders"), c.createOrder);
+r.post("/orders/:id/print-claim", needR("canKitchen"), c.printClaim); // a station screen asks to print a new ticket: one screen gets "yes", once
+r.post("/orders/:id/reprint", anyOf("canKitchen", "canTakeOrders"), c.reprint); // print the slip again (counted and logged)
 r.patch("/orders/:id/status", x.setStatus); // the rule inside decides: kitchen/manager/admin any step, waiter READY → SERVED
 
 // restaurant stock: the restaurant's OWN quantities, changed only through audited movements
