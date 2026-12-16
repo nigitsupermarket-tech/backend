@@ -92,6 +92,11 @@ const allowedOrigins = [
   process.env.CLIENT_URL_4,
   process.env.WAREHOUSE_URL, // warehouse.nigittriple.com (Cloudflare Pages)
   process.env.RESTAURANT_URL, // littlesicily.nigittriple.com (Cloudflare Pages)
+  // Little Sicily tablet app (Android WebView) and desktop app (Electron): they open their own bundled pages from these local addresses.
+  // They only ever exist on the device itself; sign-in is by token, not cookie.
+  "https://localhost",
+  "http://127.0.0.1:47831",
+  ...(process.env.RESTAURANT_APP_ORIGINS ?? "").split(","), // optional extra origins, comma separated
 ]
   .filter(Boolean)
   .map((url) => normalizeOrigin(url) as string);

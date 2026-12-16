@@ -2309,6 +2309,11 @@ model RestaurantSetting {
   materialVariancePct Float?  // a stocktake difference above this % of expected is material (default 5)
   materialVarianceValue Float? // ... or worth this much (default 10000)
   warehouseOutletId String? @db.ObjectId // which warehouse customer is THIS restaurant (empty = any restaurant outlet)
+  // ── slip printers (Wi-Fi thermal printers, raw ESC/POS). The tablet and desktop apps send the slip straight to this address on the local network. ──
+  kitchenPrinterIp   String?  // e.g. 192.168.1.50; empty = no kitchen printer set
+  kitchenPrinterPort Int?     // empty = 9100
+  barPrinterIp       String?
+  barPrinterPort     Int?
   updatedAt     DateTime @updatedAt
   @@map("restaurant_settings")
 }

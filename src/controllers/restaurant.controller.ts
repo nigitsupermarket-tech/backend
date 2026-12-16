@@ -10,6 +10,7 @@ import { randomBytes } from "crypto";
 import { suggestionFrom } from "../lib/catalog";
 import { RsRequest } from "../middlewares/restaurantAccess";
 import { controlData } from "./restaurantControls.controller";
+import { cleanPrinterHost, cleanPrinterPort } from "../lib/restaurantPrinters";
 import { inTx } from "../services/restaurantStock.service";
 import { catMap, cleanStation, feedStation, mayWorkStation, newBatchId, shouldAutoPrint, splitByStation, stationFilter, stationOfCategory, stationOfItem, stationOfTicket, STATION_LABEL } from "../lib/restaurantStations";
 import { ACTIVE, CREATABLE_ROLES, QR_TOKEN_SHAPE, RuleError, allowHit, boardFrom, buildTicket, checkTransition, guestCheck, guestView, newQrToken, policyFor, reportFrom, ticketNumber } from "../lib/restaurantLogic";
@@ -55,6 +56,13 @@ export const putSettings = h(async (req, res) => {
   const b = req.body ?? {}; const data: any = {};
   for (const k of SETTING_FIELDS) if (b[k] !== undefined) data[k] = k === "name" ? txt(b[k], "Name", 80) : k === "currencySymbol" ? (txt(b[k], "Currency symbol", 5)) : ["logo", "background", "tiktokUrl", "instagramUrl", "facebookUrl", "googleReviewUrl", "websiteUrl", "allergensUrl", "privacyUrl"].includes(k) ? url(b[k], k) : optTxt(b[k], 160);
   if (b.soundEnabled !== undefined) data.soundEnabled = !!b.soundEnabled;
+  // printer addresses: "" clears one; anything odd is refused with a plain message (the apps print straight to these over the Wi-Fi)
+  try {
+    for (const p of ["kitchen", "bar"] as const) {
+      if (b[`${p}PrinterIp`] !== undefined) data[`${p}PrinterIp`] = cleanPrinterHost(b[`${p}PrinterIp`]);
+      if (b[`${p}PrinterPort`] !== undefined) data[`${p}PrinterPort`] = cleanPrinterPort(b[`${p}PrinterPort`]);
+    }
+  } catch (e: any) { throw new AppError(e.message, 400); }
   Object.assign(data, controlData(b)); // thresholds and rules the owner sets
   await settings();
   ok(res, await prisma.restaurantSetting.update({ where: { key: "main" }, data }));
@@ -297,14 +305,34 @@ export const printClaim = h(async (req, res) => {
   const r = await prisma.restaurantOrder.updateMany({ where: { id, printedAt: null }, data: { printedAt: new Date(), printedByName: req.rs!.name, printCount: (o.printCount ?? 0) + 1 } });
   ok(res, { order: await prisma.restaurantOrder.findUnique({ where: { id } }), claimed: r.count > 0 });
 });
+/** Count one more printed copy and write it on the order's history. Shared by "Print again" and by a second press of "Print". */
+async function countReprint(req: any, o: any) {
+  const id = String(o.id); const n = (o.printCount ?? 0) + 1;
+  const updated = await prisma.restaurantOrder.update({ where: { id }, data: { printCount: n, printedAt: o.printedAt ?? new Date(), printedByName: o.printedByName ?? req.rs!.name } });
+  await prisma.restaurantOrderEvent.create({ data: { orderId: id, orderNumber: o.number, kind: "REPRINT", reason: `Printed again at the ${STATION_LABEL[stationOfTicket(o)].toLowerCase()} (copy ${n})`, byId: req.rs!.id, byName: req.rs!.name, byRole: req.rs!.role } }).catch((e: any) => console.error("[restaurant] reprint history:", e?.message));
+  return { updated, copy: n };
+}
 /** Reprint: always allowed for the station's people (a jam, a lost slip); counted, and written on the order's history. */
 export const reprint = h(async (req, res) => {
   const id = oid(req.params.id); const o: any = await must(prisma.restaurantOrder.findUnique({ where: { id } }), "Order");
   if (!mayWorkStation(req.rs!.role, req.rs!.station, o.station)) throw new AppError("This ticket belongs to the other station", 403);
-  const n = (o.printCount ?? 0) + 1;
-  const updated = await prisma.restaurantOrder.update({ where: { id }, data: { printCount: n, printedAt: o.printedAt ?? new Date(), printedByName: o.printedByName ?? req.rs!.name } });
-  await prisma.restaurantOrderEvent.create({ data: { orderId: id, orderNumber: o.number, kind: "REPRINT", reason: `Printed again at the ${STATION_LABEL[stationOfTicket(o)].toLowerCase()} (copy ${n})`, byId: req.rs!.id, byName: req.rs!.name, byRole: req.rs!.role } }).catch((e: any) => console.error("[restaurant] reprint history:", e?.message));
-  ok(res, updated);
+  ok(res, (await countReprint(req, o)).updated);
+});
+/**
+ * The Print button on the tablet and desktop apps. The first press is the real print: it claims the ticket (so a station screen that prints
+ * by itself never prints it again) and is not a "reprint". Any later press is a reprint: counted and written on the history.
+ * The app builds the slip and sends it to the printer itself; the server only keeps the count.
+ */
+export const printNow = h(async (req, res) => {
+  const id = oid(req.params.id); const o: any = await must(prisma.restaurantOrder.findUnique({ where: { id } }), "Order");
+  if (!mayWorkStation(req.rs!.role, req.rs!.station, o.station)) throw new AppError("This ticket belongs to the other station", 403);
+  if (o.status === "CANCELLED") throw new AppError("A cancelled order is not printed", 400);
+  const firstCopy = (o.printCount ?? 0) + 1;
+  const claim = await prisma.restaurantOrder.updateMany({ where: { id, printedAt: null }, data: { printedAt: new Date(), printedByName: req.rs!.name, printCount: firstCopy } });
+  if (claim.count > 0) return ok(res, { order: await prisma.restaurantOrder.findUnique({ where: { id } }), first: true, copy: firstCopy });
+  const fresh: any = await prisma.restaurantOrder.findUnique({ where: { id } });
+  const { updated, copy } = await countReprint(req, fresh ?? o);
+  ok(res, { order: updated, first: false, copy });
 });
 
 // ── reports ─────────────────────────────────────────────────────────────────

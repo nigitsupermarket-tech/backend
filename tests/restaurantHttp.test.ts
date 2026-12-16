@@ -171,5 +171,26 @@ const reset = () => {
   assert.equal((await call("d", "POST", `/tables/${ID("t1")}/qr`)).status, 403); r = await call("a", "POST", `/tables/${ID("t1")}/qr`); assert.equal(r.status, 200); assert.notEqual(r.body.data.qrToken, tok1);
   assert.equal((await call(null, "GET", `/public/table/${tok1}`)).status, 404, "the old printed code stops working"); assert.equal((await call(null, "GET", `/public/table/${r.body.data.qrToken}`)).status, 200);
 
+  // ═══ printing from the tablet: the first press prints, later presses are marked reprints; printer addresses live in the settings ═══
+  reset();
+  r = await order("d"); assert.equal(r.status, 201); const pid = r.body.data.tickets[0].id;
+  assert.equal((await call(null, "POST", `/orders/${pid}/print`)).status, 401);
+  r = await call("d", "POST", `/orders/${pid}/print`); assert.equal(r.status, 200, JSON.stringify(r.body)); assert.equal(r.body.data.first, true, "first press = the real print"); assert.equal(r.body.data.copy, 1); assert.equal(r.body.data.order.printCount, 1);
+  assert.ok(T.restaurantOrder.find((o) => o.id === pid)!.printedAt, "marked as printed, so a station screen never prints it a second time");
+  assert.equal((T.restaurantOrderEvent ?? []).filter((e) => e.kind === "REPRINT").length, 0, "the first print is not a reprint in the history");
+  r = await call("d", "POST", `/orders/${pid}/print`); assert.equal(r.body.data.first, false, "second press = a reprint"); assert.equal(r.body.data.copy, 2);
+  assert.equal((T.restaurantOrderEvent ?? []).filter((e) => e.kind === "REPRINT").length, 1, "the reprint is written on the order's history");
+  T.restaurantOrder.find((o) => o.id === pid)!.status = "CANCELLED"; assert.equal((await call("d", "POST", `/orders/${pid}/print`)).status, 400, "a cancelled ticket is not printed");
+  r = await order("d", { items: [{ itemId: ID("i1"), qty: 1 }] }); const pid2 = r.body.data.tickets[0].id;
+  r = await call("e", "POST", `/orders/${pid2}/print`); assert.equal(r.body.data.first, true, "the kitchen account may print too");
+  assert.equal((await call("c", "POST", `/orders/${pid2}/print`)).status, 403, "an accountant cannot print slips");
+  // printer addresses
+  r = await call("a", "PUT", "/settings", { kitchenPrinterIp: " 192.168.1.50 ", barPrinterIp: "192.168.1.51", barPrinterPort: "9101" }); assert.equal(r.status, 200, JSON.stringify(r.body));
+  r = await call("d", "GET", "/settings"); assert.equal(r.body.data.kitchenPrinterIp, "192.168.1.50"); assert.equal(r.body.data.barPrinterIp, "192.168.1.51"); assert.equal(r.body.data.barPrinterPort, 9101); assert.ok(r.body.data.kitchenPrinterPort == null, "empty port = 9100 in the apps");
+  assert.equal((await call("a", "PUT", "/settings", { barPrinterIp: "http://192.168.1.51" })).status, 400, "an address with http:// is refused"); assert.equal((await call("a", "PUT", "/settings", { barPrinterPort: 70000 })).status, 400);
+  assert.equal((await call("d", "PUT", "/settings", { barPrinterIp: "10.0.0.9" })).status, 403, "only the owner side changes printers");
+  r = await call("a", "PUT", "/settings", { barPrinterIp: "" }); assert.ok(r.body.data.barPrinterIp == null, "empty clears a printer");
+  r = await call(null, "GET", "/public/menu"); assert.ok(!JSON.stringify(r.body).includes("192.168.1.50"), "the public menu never shows where the printers are");
+
   server.close(); console.log("restaurantHttp: all tests passed");
 })().catch((e) => { console.error(e); process.exit(1); });
