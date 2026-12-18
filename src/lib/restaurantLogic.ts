@@ -88,12 +88,21 @@ const NEXT: Record<string, RStatus[]> = {
   READY: ["ATTENDING", "SERVED", "CANCELLED"],
   SERVED: [], CANCELLED: [],
 };
-/** May `role` move a ticket from `from` to `to`? Kitchen/manager/admin set any allowed step; a waiter may only mark a READY ticket served. */
-export function checkTransition(role: string, from: string, to: string): void {
+// A drink is not prepared like a meal: bar tickets skip "being prepared" and only go waiting -> ready to serve -> served.
+const NEXT_BAR: Record<string, RStatus[]> = {
+  NOT_ATTENDED: ["READY", "SERVED", "CANCELLED"],
+  READY: ["NOT_ATTENDED", "SERVED", "CANCELLED"],
+  ATTENDING: ["READY", "SERVED", "CANCELLED"],   // only a ticket that was already being prepared before this rule existed
+  SERVED: [], CANCELLED: [],
+};
+/** May `role` move a ticket from `from` to `to`? Kitchen/manager/admin set any allowed step; a waiter may only mark a READY ticket served. `station` BAR uses the drinks flow. */
+export function checkTransition(role: string, from: string, to: string, station?: string | null): void {
   if (!(STATUSES as readonly string[]).includes(to)) throw new RuleError("Unknown status");
   if (!NEXT[from]) throw new RuleError("Unknown current status");
   if (from === to) return;
-  if (!NEXT[from].includes(to as RStatus)) throw new RuleError(`A ${STATUS_LABEL[from as RStatus].toLowerCase()} order cannot become ${STATUS_LABEL[to as RStatus].toLowerCase()}`);
+  const next = station === "BAR" ? NEXT_BAR : NEXT;
+  if (station === "BAR" && to === "ATTENDING") throw new RuleError("Drinks are not prepared like a meal: mark them ready to serve, or served");
+  if (!next[from].includes(to as RStatus)) throw new RuleError(`A ${STATUS_LABEL[from as RStatus].toLowerCase()} order cannot become ${STATUS_LABEL[to as RStatus].toLowerCase()}`);
   const p = policyFor(role);
   if (p.canSetStatus) return;
   if (p.canServe && from === "READY" && to === "SERVED") return;

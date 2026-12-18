@@ -42,7 +42,7 @@ export async function changeOrderStatus(orderId: string, to: string, reason: unk
   return inTx(async (db) => {
     const o: any = await db.restaurantOrder.findUnique({ where: { id: orderId } });
     if (!o) throw new RuleError("Order not found", 404);
-    checkTransition(who.role, o.status, to);
+    checkTransition(who.role, o.status, to, o.station);
     if (o.status === to) return { order: o, replay: true };               // pressing the same button twice changes nothing
     const data: any = { status: to, statusById: who.id, statusByName: who.name, statusAt: new Date() };
     if (to === "CANCELLED") {

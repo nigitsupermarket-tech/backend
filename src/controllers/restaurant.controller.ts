@@ -13,6 +13,7 @@ import { controlData } from "./restaurantControls.controller";
 import { cleanPrinterHost, cleanPrinterPort } from "../lib/restaurantPrinters";
 import { inTx } from "../services/restaurantStock.service";
 import { catMap, cleanStation, feedStation, mayWorkStation, newBatchId, shouldAutoPrint, splitByStation, stationFilter, stationOfCategory, stationOfItem, stationOfTicket, STATION_LABEL } from "../lib/restaurantStations";
+import { outOfStockIds } from "../lib/restaurantMenuStock";
 import { ACTIVE, CREATABLE_ROLES, QR_TOKEN_SHAPE, RuleError, allowHit, boardFrom, buildTicket, checkTransition, guestCheck, guestView, newQrToken, policyFor, reportFrom, ticketNumber } from "../lib/restaurantLogic";
 
 type H = (req: RsRequest, res: Response) => Promise<any>;
@@ -41,11 +42,17 @@ async function settings(): Promise<any> {
 // ── public menu (no sign-in) ────────────────────────────────────────────────
 export const publicMenu = h(async (_req, res) => {
   const [s, cats, items] = await Promise.all([settings(), prisma.restaurantCategory.findMany({ where: { isActive: true }, orderBy: [{ sortOrder: "asc" }, { name: "asc" }] }), prisma.restaurantItem.findMany({ where: { isAvailable: true }, orderBy: [{ sortOrder: "asc" }, { name: "asc" }] })]);
+  let shown = items as any[];
+  if (s?.hideOutOfStock === true) {                         // the admin chose "only products in stock"; the default shows every product
+    const [stock, recipes] = await Promise.all([prisma.restaurantStockItem.findMany({}), prisma.restaurantRecipe.findMany({})]);
+    const gone = outOfStockIds(shown, recipes as any, new Map((stock as any[]).map((x) => [x.id, x])));
+    shown = shown.filter((i) => !gone.has(i.id));
+  }
   res.setHeader("Cache-Control", "public, max-age=30");
   ok(res, {
     site: Object.fromEntries(PUBLIC_FIELDS.map((k) => [k, s?.[k] ?? null])),
     categories: (cats as any[]).map((c) => ({ id: c.id, name: c.name, nameIt: c.nameIt, parentId: c.parentId })),
-    items: (items as any[]).map((i) => ({ id: i.id, name: i.name, nameIt: i.nameIt, description: i.description, descriptionIt: i.descriptionIt, price: i.price, categoryId: i.categoryId, image: i.image, allergens: i.allergens })),
+    items: shown.map((i) => ({ id: i.id, name: i.name, nameIt: i.nameIt, description: i.description, descriptionIt: i.descriptionIt, price: i.price, categoryId: i.categoryId, image: i.image, allergens: i.allergens })),
   });
 });
 
@@ -56,6 +63,7 @@ export const putSettings = h(async (req, res) => {
   const b = req.body ?? {}; const data: any = {};
   for (const k of SETTING_FIELDS) if (b[k] !== undefined) data[k] = k === "name" ? txt(b[k], "Name", 80) : k === "currencySymbol" ? (txt(b[k], "Currency symbol", 5)) : ["logo", "background", "tiktokUrl", "instagramUrl", "facebookUrl", "googleReviewUrl", "websiteUrl", "allergensUrl", "privacyUrl"].includes(k) ? url(b[k], k) : optTxt(b[k], 160);
   if (b.soundEnabled !== undefined) data.soundEnabled = !!b.soundEnabled;
+  if (b.hideOutOfStock !== undefined) data.hideOutOfStock = !!b.hideOutOfStock;
   // printer addresses: "" clears one; anything odd is refused with a plain message (the apps print straight to these over the Wi-Fi)
   try {
     for (const p of ["kitchen", "bar"] as const) {

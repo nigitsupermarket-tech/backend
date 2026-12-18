@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from "express";
+import { scaleLinkedClauses } from "../lib/scaleFilter";
 import prisma from "../config/database";
 import { AppError, NotFoundError } from "../utils/appError";
 import { AuthRequest } from "../middlewares/auth.middleware";
@@ -1740,6 +1741,7 @@ export const getProducts = async (
       sort = "newest",
       tags,
       includeFrozen,
+      scaleLinked,
     } = req.query;
 
     const skip = (Number(page) - 1) * Number(limit);
@@ -1829,6 +1831,14 @@ export const getProducts = async (
       }
     }
     if (tags) where.tags = { hasSome: (tags as string).split(",") };
+
+    // ── Scale machine link ───────────────────────────────────────────────
+    // scaleLinked=true → only products linked to the physical scale;
+    // scaleLinked=false → only the rest (see lib/scaleFilter.ts).
+    const scaleClauses = scaleLinkedClauses(scaleLinked);
+    if (scaleClauses.length) {
+      where.AND = [...(where.AND || []), ...scaleClauses];
+    }
 
     // ── Sorting ──────────────────────────────────────────────────────────────
     let products: any[];

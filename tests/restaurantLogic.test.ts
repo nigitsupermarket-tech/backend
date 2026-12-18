@@ -86,3 +86,15 @@ assert.ok(!mg.canApproveAdjustment && !mg.canAdjustStock && mg.canRequestAdjustm
 assert.ok(!acc.canRecordUsage && !acc.canRecordWastage && !acc.canRequestAdjustment && !acc.canApproveAdjustment && !acc.canManageRecipes && !acc.canStocktake && acc.canViewStocktake && acc.reportScope === "FULL", "accountant is read only");
 assert.ok(!wt.canViewStock && !wt.canRecordUsage && !wt.canRecordWastage && !wt.canRequestAdjustment && wt.reportScope === "NONE", "waiter has no stock rights");
 console.log("restaurantLogic: all tests passed");
+
+// ── bar tickets: a drink is not prepared, it goes waiting -> ready to serve -> served ──
+{
+  const bar = (r: string, a: string, b: string) => checkTransition(r, a, b, "BAR");
+  bar("KITCHEN", "NOT_ATTENDED", "READY"); bar("KITCHEN", "READY", "SERVED"); bar("KITCHEN", "NOT_ATTENDED", "SERVED"); bar("WAITER", "READY", "SERVED");
+  assert.throws(() => bar("KITCHEN", "NOT_ATTENDED", "ATTENDING"), /not prepared like a meal/, "no 'being prepared' for drinks");
+  assert.throws(() => bar("WAITER", "NOT_ATTENDED", "SERVED"), (e: any) => e.status === 403, "a waiter still cannot skip ahead");
+  assert.throws(() => bar("KITCHEN", "SERVED", "READY"), /cannot become/);
+  assert.doesNotThrow(() => checkTransition("KITCHEN", "NOT_ATTENDED", "ATTENDING", "KITCHEN"), "the kitchen keeps its preparing step");
+  assert.doesNotThrow(() => checkTransition("KITCHEN", "NOT_ATTENDED", "ATTENDING"), "a ticket without a station is the kitchen's");
+}
+console.log("restaurantLogic (bar flow): ok");

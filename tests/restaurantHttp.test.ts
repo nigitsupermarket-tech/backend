@@ -192,5 +192,23 @@ const reset = () => {
   r = await call("a", "PUT", "/settings", { barPrinterIp: "" }); assert.ok(r.body.data.barPrinterIp == null, "empty clears a printer");
   r = await call(null, "GET", "/public/menu"); assert.ok(!JSON.stringify(r.body).includes("192.168.1.50"), "the public menu never shows where the printers are");
 
+  // out-of-stock products: shown by default (no stock shown anywhere); the admin can choose to hide them
+  {
+    const cat = (await call("b", "POST", "/categories", { name: "Beers" })).body.data;
+    const stk = (await call("b", "POST", "/stock", { name: "Becks bottle", unit: "pcs" })).body.data;
+    const it = (await call("b", "POST", "/items", { name: "Becks", price: 4000, categoryId: cat.id })).body.data;
+    assert.equal((await call("b", "PUT", `/items/${it.id}/tracking`, { trackingMode: "DIRECT_STOCK_TRACKED", directStockItemId: stk.id, directQtyPerSale: 1 })).status, 200, "tracked to one stock item");
+    r = await call(null, "GET", "/public/menu"); assert.ok(r.body.data.items.some((i: any) => i.id === it.id), "zero stock is shown by default");
+    assert.ok(!JSON.stringify(r.body.data.items).includes('"qty"') && !JSON.stringify(r.body.data.items).includes("stock"), "no stock figures in the menu");
+    assert.equal((await call("d", "PUT", "/settings", { hideOutOfStock: true })).status, 403, "only the owner side decides");
+    assert.equal((await call("a", "PUT", "/settings", { hideOutOfStock: true })).status, 200);
+    r = await call(null, "GET", "/public/menu"); assert.ok(!r.body.data.items.some((i: any) => i.id === it.id), "hidden when out of stock and the admin chose to hide");
+    T.restaurantStockItem.find((x) => x.id === stk.id)!.qty = 12;
+    r = await call(null, "GET", "/public/menu"); assert.ok(r.body.data.items.some((i: any) => i.id === it.id), "back on the menu once there is stock");
+    await call("a", "PUT", "/settings", { hideOutOfStock: false });
+    T.restaurantStockItem.find((x) => x.id === stk.id)!.qty = 0;
+    r = await call(null, "GET", "/public/menu"); assert.ok(r.body.data.items.some((i: any) => i.id === it.id), "switched back: zero stock shown again");
+  }
+
   server.close(); console.log("restaurantHttp: all tests passed");
 })().catch((e) => { console.error(e); process.exit(1); });

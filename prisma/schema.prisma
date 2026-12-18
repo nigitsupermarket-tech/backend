@@ -2314,6 +2314,8 @@ model RestaurantSetting {
   kitchenPrinterPort Int?     // empty = 9100
   barPrinterIp       String?
   barPrinterPort     Int?
+  // ── menu display: true = hide products that are out of stock; empty/false (default) = show every product, no stock shown anywhere ──
+  hideOutOfStock     Boolean?
   updatedAt     DateTime @updatedAt
   @@map("restaurant_settings")
 }
