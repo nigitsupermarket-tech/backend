@@ -2075,6 +2075,13 @@ export const getPOSCatalog = async (
         scaleUnit: true,
         scaleStep: true,
         scaleWareCode: true,
+        // What a scalable product is actually PRICED by (price per scaleUnit)
+        // and its order limits. Without pricePerUnit the POS falls back to
+        // `price` (the fixed selling price) and a scale-label scan prices
+        // every gram at the whole-product price.
+        pricePerUnit: true,
+        minOrderQty: true,
+        maxOrderQty: true,
         images: true, // scalar String[] — client keeps only images[0] as its thumbnail
         updatedAt: true,
         variations: {
